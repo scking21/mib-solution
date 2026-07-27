@@ -1,0 +1,138 @@
+# MIB adjudication policy.
+#
+# Sources, marked per entry:
+#   [manual]   stated explicitly in FIELD_MANUAL.md
+#   [inferred] not in the manual; derived from aggregate statistics over
+#              data/train_labels.csv. Every inferred entry is a general policy
+#              statement over a small closed vocabulary, never a per-case rule.
+#              Rationale is recorded inline so a reviewer can check the claim.
+version: 1
+
+vocab:
+  # [manual] "Disqualifying flags"
+  disqualifying_flags:
+    - memory_tampering
+    - planetary_embargo
+    - active_warrant
+    - biohazard_red
+
+  # [manual] "Review-only flags"
+  review_flags:
+    - identity_conflict
+    - sponsor_mismatch
+    - illegible_biometrics
+    - rescinded_denial
+
+  # [manual] "Known revoked sponsors in the public manual". The manual states
+  # "Other revoked sponsors may appear in examples" — those are NOT enumerated
+  # here on purpose. 864 of 1000 training sponsor ids are distinct, so a learned
+  # id list would be memorization that cannot generalize to the private test set.
+  # Additional revocations must be detected from visible document evidence
+  # (a revocation stamp or note), not from an id lookup.
+  revoked_sponsors:
+    - SPN-0007
+    - SPN-0139
+    - SPN-4040
+
+  # [inferred] Home-world embargo. Only 13 distinct home worlds exist, so this
+  # generalizes as a policy list rather than memorizing cases.
+  #   TRAPPIST-1e   32/32 DENIED, all 32 carry the planetary_embargo flag
+  #   Eris Relay    18/18 DENIED, all 18 carry the flag
+  #   Wolf-1061c    56/77 DENIED (72.7%) but only 5/77 carry the flag
+  # The first two are already caught by the disqualifying-flag rule; Wolf-1061c
+  # is the load-bearing entry — an embargo the public manual does not document.
+  embargoed_worlds:
+    - TRAPPIST-1e
+    - Eris Relay
+    - Wolf-1061c
+
+  # [manual] "DIP-1: diplomatic mission, fee may be waived."
+  fee_exempt_visa:
+    - DIP-1
+
+  # [manual] "MED-3: medical or biological consultation, requires clean
+  # biohazard check." Training packets never state a clean check, so a MED-3
+  # not already denied for biohazard_red is a MED-3 with the check missing.
+  biohazard_check_visa:
+    - MED-3
+
+  # [manual] "TRANSIT-7: transit only; work authorization should usually be denied."
+  transit_visa:
+    - TRANSIT-7
+
+  # [manual] Closed vocabularies, used by the extractor to snap noisy OCR output.
+  # Observed complete over all 1000 training rows.
+  species_codes:
+    [ALPHA_DRACONIAN, ANDROMEDAN, AQUARIAN_MANTIS, ARCTURIAN, CENTAURI_SYNTH,
+     JOVIAN_GASFORM, KAIJU_MICRO, LUNA_SECURID, ORION_GRAYS, SIRIUS_AVIAN,
+     TRIANGULAN, VENUSIAN_MYCELIAL]
+  home_worlds:
+    ["Barnard-c", "Eris Relay", "Europa Station", "Gliese-581g", "Kepler-186f",
+     "Luyten-b", "Mars Dome-7", "Proxima-b", "Sirius Outpost", "TRAPPIST-1e",
+     "Titan Freeport", "Wolf-1061c", "Zeta Reticuli"]
+  visa_classes: [XW-1, XW-2, DIP-1, MED-3, TRANSIT-7]
+  fee_statuses: [paid, waived, unpaid, unknown]
+  declared_purposes:
+    ["archive audit", "cultural exchange", "diplomatic", "field repair",
+     "medical consult", "reactor maintenance", "research", "transit",
+     "translation", "xenobotany"]
+
+thresholds:
+  # [manual] "Applications are stale if the arrival date is more than 180 days
+  # before packet receipt, except for DIP-1 packets with a valid diplomatic note."
+  staleness_days: 180
+  # [inferred] Fallback when no receipt date is recoverable from the packet.
+  # Among cases otherwise clean under the manual, 2025 arrival dates are 20/31
+  # DENIED vs 35/247 for 2026-02 onward. Used only when receipt date is missing.
+  staleness_fallback_cutoff: "2026-01-01"
+
+# Ordered cascade. The first rule whose predicate fires assigns the case to that
+# terminal; the terminal's class posterior is fitted from training data (see
+# mib/decide.py). Order is load-bearing — disqualifying conditions must be
+# evaluated before review conditions, or a denial gets downgraded to a review.
+#
+# `predicate` names a function in mib/policy.py PREDICATES.
+cascade:
+  # [manual] Trusted-evidence precedence rank 1: "visible MIB adjudicator stamp
+  # or signed manual note". A "Manual Adjudicator Note" page states
+  # "Finding: <DECISION>. Reason: ...". Measured over 250 training packets:
+  # present on 18.4%, never more than one per packet, and matching the true
+  # adjudication 46/46 = 100%.
+  #
+  # These are still terminals with fitted posteriors, not hardcoded answers —
+  # the fit re-derives how far to trust the note, so if the private test set
+  # contains rescinded or contradicted notes the posterior degrades gracefully
+  # instead of the pipeline blindly obeying them. Only *visibly rendered* notes
+  # reach here; quarantined text is dropped before extraction.
+  - terminal: note_approved
+    predicate: note_says_approved
+  - terminal: note_denied
+    predicate: note_says_denied
+  - terminal: note_review
+    predicate: note_says_review
+  - terminal: disqualifying_flag      # [manual] 186/186 DENIED in train
+    predicate: has_disqualifying_flag
+  - terminal: transit_visa            # [manual] 53/53 DENIED
+    predicate: is_transit_visa
+  - terminal: embargoed_dip           # [manual+measured] DIP-1 from an embargoed
+    predicate: is_embargoed_dip       # world, no diplomatic note: 11A/18D/10R
+  - terminal: embargoed_world         # [inferred] see vocab.embargoed_worlds
+    predicate: is_embargoed_world
+  - terminal: fee_unpaid              # [manual] 50/50 DENIED
+    predicate: is_fee_unpaid
+  - terminal: revoked_sponsor         # [manual] public list only
+    predicate: is_revoked_sponsor
+  - terminal: stale_application       # [manual] date rule
+    predicate: is_stale
+  - terminal: fee_unknown             # [manual] 44/44 NEEDS_REVIEW
+    predicate: is_fee_unknown
+  - terminal: arrival_date_missing    # [manual] "missing or hidden-only -> review"
+    predicate: is_arrival_date_untrusted
+  - terminal: fee_waived_nondip       # [manual] waived needs DIP-1 or visible waiver
+    predicate: is_fee_waived_without_basis
+  - terminal: review_flags            # [manual] review-only flags
+    predicate: has_review_flag
+  - terminal: med3_no_check           # [manual] MED-3 requires a clean biohazard
+    predicate: is_med3_no_clean_check # check; none is visible in the packet
+  - terminal: clean                   # fallthrough
+    predicate: always

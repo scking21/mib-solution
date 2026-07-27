@@ -1,0 +1,11 @@
+# Keep the build context small — it all counts toward the 4 GiB image cap.
+.venv/
+.git/
+data/
+out/
+tests/
+scripts/
+*.zip
+*.pyc
+__pycache__/
+.DS_Store

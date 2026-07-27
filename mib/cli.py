@@ -1,0 +1,483 @@
+"""Pipeline entrypoint: a directory of PDFs in, predictions.jsonl out.
+
+    python3 -m mib.cli <input_pdf_dir> <output_path>
+
+Design constraints from DOCKER_SUBMISSION.md, all load-bearing:
+  * read-only root filesystem, only /tmp writable
+  * 4 vCPU / 8 GiB, 6 s per PDF averaged over the run
+  * no network
+
+Two invariants this module exists to guarantee, both worth more than accuracy:
+  1. **Exactly one row per input PDF.** evaluate.py counts a missing case
+     against the full extraction AND classification maximum on top of the
+     missing-case penalty, so omitting is strictly dominated by emitting a
+     low-confidence NEEDS_REVIEW.
+  2. **Every row passes validate_submission.py.** That validator requires
+     sponsor_id ~ ^SPN-[0-9]{4}$ and a real ISO arrival_date on every row, with
+     no empty-allowed path. Unrecoverable values get syntactic sentinels; a
+     wrong field costs its own weight, a malformed row risks the submission.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import sys
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from pathlib import Path
+
+from rapidfuzz import fuzz
+
+from .decide import decide, posterior_for
+from .extract import extract_corrections, extract_fields
+from .ingest import load_packet
+from .policy import Case, Policy
+
+# Sentinels for values that could not be recovered from trusted evidence.
+# Chosen to be obviously synthetic so a reviewer cannot mistake them for
+# extracted data, while still satisfying the validator's regexes.
+SENTINEL_SPONSOR = "SPN-0000"
+SENTINEL_DATE = "1970-01-01"
+
+FIELD_ORDER = [
+    "case_id", "applicant_name", "species_code", "home_world", "visa_class",
+    "sponsor_id", "arrival_date", "declared_purpose", "risk_flags", "fee_status",
+    "adjudication", "confidence",
+]
+
+_POLICY: Policy | None = None
+_POSTERIORS: dict | None = None
+
+
+def _init_worker(policy_path: str, posteriors_path: str) -> None:
+    """Load policy once per worker rather than once per PDF."""
+    global _POLICY, _POSTERIORS
+    _POLICY = Policy.load(policy_path)
+    with open(posteriors_path) as fh:
+        _POSTERIORS = json.load(fh)
+
+
+# One pathological PDF must degrade one case, not the run. The scoring contract
+# can only score output that exists, so a parse that never returns is strictly
+# worse than a fallback row: alarm out of it and move on. 90 s is ~15x the
+# slowest legitimate packet observed (OCR-heavy, multi-page).
+PER_PDF_TIMEOUT_S = 90
+
+# Pool-level backstop for hangs the alarm cannot interrupt. If NO future
+# completes for this long, every worker lane is wedged and nothing pending
+# will ever finish; queued work would have kept completions flowing.
+STALL_TIMEOUT_S = 300.0
+
+
+class _PdfTimeout(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    raise _PdfTimeout(f"parse exceeded {PER_PDF_TIMEOUT_S}s")
+
+
+def process_one(pdf_path: str) -> dict:
+    """Parse, extract, adjudicate one packet. Never raises, never hangs."""
+    case_id = Path(pdf_path).stem
+    # SIGALRM only exists on POSIX; the scoring container is Linux. Tasks run on
+    # the worker's main thread, which is what signal delivery requires.
+    use_alarm = hasattr(signal, "SIGALRM")
+    if use_alarm:
+        signal.signal(signal.SIGALRM, _alarm)
+        signal.alarm(PER_PDF_TIMEOUT_S)
+    try:
+        return _process(pdf_path, case_id)
+    except Exception as exc:  # last-resort guard: still emit a valid row
+        return _fallback_row(case_id, f"{type(exc).__name__}: {exc}")
+    finally:
+        if use_alarm:
+            signal.alarm(0)
+
+
+# Fields that actually decide an adjudication. How many of these we recovered
+# is the strongest available proxy for whether a `clean` verdict means "nothing
+# disqualifying here" or "we could not read the disqualifying part".
+DECISIVE = ("risk_flags", "visa_class", "fee_status", "arrival_date")
+
+
+def evidence_bucket(fields: dict[str, tuple[str, float]]) -> str:
+    """Coarse extraction-quality band, used to condition the class posterior.
+
+    `clean` is the terminal every unreadable packet falls into, so its raw
+    posterior blends two very different populations: genuinely clean cases
+    (mostly APPROVED) and cases whose disqualifying evidence we missed. Splitting
+    by how much decisive evidence was actually recovered separates them, which
+    is what stops the EV rule approving packets it simply failed to read.
+
+    Three bands only — enough to separate the populations, coarse enough that
+    every bucket keeps a few dozen supporting cases.
+    """
+    read = sum(1 for f in DECISIVE if fields.get(f, ("", 0.0))[1] > 0)
+    if read == len(DECISIVE):
+        return "full"
+    if read >= len(DECISIVE) - 1:
+        return "most"
+    return "sparse"
+
+
+def evidence_key(terminal: str, fields: dict[str, tuple[str, float]]) -> str:
+    """Posterior lookup key: policy situation conditioned on evidence quality."""
+    return f"{terminal}|{evidence_bucket(fields)}"
+
+
+# Fields with no closed vocabulary and no normalizer to snap OCR damage back
+# onto. Every other field can repair a mangled character against its own
+# vocabulary; a name cannot, so its variants must be reconciled against each
+# other instead.
+FREETEXT_FIELDS = ("applicant_name",)
+# Similarity above which two candidate strings are treated as the same value
+# seen through different amounts of OCR damage. 'Luvara Solrix' vs
+# 'Luvara Solnx' scores 0.92; two genuinely different people on the same packet
+# (an applicant and their sponsor) score far below.
+FREETEXT_SAME = 80.0
+
+
+def _resolve_freetext(field: str, per_page: list[dict], is_native: list[bool]) -> str:
+    """Reconcile OCR variants of a free-text value across pages.
+
+    The default rule — highest confidence wins — cannot work here, because the
+    name extractor returns the same confidence for every page it reads. Ties
+    then resolve by dict insertion order, i.e. by page number, and page 1 is
+    frequently the scanned copy: measured, we were choosing `Anul Oritari`
+    (OCR, page 1) over `Ariul Oritari` (native text layer, page 2), and
+    `Luvara Solnx` (OCR, page 1) over `Luvara Solrix` (pages 3 and 4).
+
+    Two signals were being discarded, and both are used here:
+
+      * repetition — the same string read off several pages is more likely the
+        true one than a variant seen once;
+      * source — a native text layer is exact, OCR is lossy.
+
+    So: cluster candidates by similarity, take the cluster with the most page
+    support, and inside it prefer the variant with the most votes, then a
+    native-page reading, then the longer string (OCR damage more often drops a
+    character than invents one). Every tie-break is total and deterministic, so
+    the same packet always resolves the same way.
+    """
+    cands: list[tuple[str, bool]] = []
+    for page, native in zip(per_page, is_native):
+        value = page.get(field, ("", 0.0))[0]
+        if value:
+            cands.append((value, native))
+    if not cands:
+        return ""
+
+    clusters: list[list[tuple[str, bool]]] = []
+    for value, native in cands:
+        for cluster in clusters:
+            if fuzz.ratio(value.casefold(), cluster[0][0].casefold()) >= FREETEXT_SAME:
+                cluster.append((value, native))
+                break
+        else:
+            clusters.append([(value, native)])
+
+    # Largest cluster wins; ties broken deterministically by first member.
+    clusters.sort(key=lambda c: (-len(c), c[0][0]))
+    winner = clusters[0]
+
+    scores: dict[str, tuple[int, int, int]] = {}
+    for value, native in winner:
+        votes, has_native, _ = scores.get(value, (0, 0, 0))
+        scores[value] = (votes + 1, max(has_native, int(native)), len(value))
+    return max(sorted(scores), key=lambda v: scores[v])
+
+
+def _extract_packet(packet, policy) -> tuple[dict[str, tuple[str, float]], dict[str, float]]:
+    """Extract per page, then resolve across pages.
+
+    Per page, because word boxes are page-local: concatenating pages would put
+    two different pages' words on the same "line" whenever their y happened to
+    match, and geometric pairing would pair a label with a value from another
+    page.
+
+    Returns (resolved fields, per-field agreement). Agreement is the share of
+    pages that produced a value which produced the *winning* value. Two pages
+    independently saying `DIP-1` is much stronger evidence than one page saying
+    it, so agreement damps the field's confidence below — which in turn moves
+    the case into a weaker `evidence_bucket` and so a wider posterior. That
+    bucket is the only route by which extraction quality reaches the reported
+    confidence; `_process` deliberately does not apply it a second time.
+    """
+    per_page: list[dict[str, tuple[str, float]]] = []
+    page_is_native: list[bool] = []
+    for page in packet.pages:
+        if not page.text.strip():
+            continue
+        per_page.append(extract_fields(page.text, policy, words=page.words))
+        # A native text layer is exact; OCR is lossy. Kept so free-text
+        # resolution can break a tie towards the page that cannot have
+        # mis-read a character.
+        page_is_native.append(not page.needs_ocr)
+
+    if not per_page:  # nothing readable; let the caller fall back
+        return {}, {}
+
+    resolved: dict[str, tuple[str, float]] = {}
+    agreement: dict[str, float] = {}
+    fields = {k for page in per_page for k in page}
+
+    for field in fields:
+        votes: dict[str, float] = {}
+        for page in per_page:
+            value, conf = page.get(field, ("", 0.0))
+            if value:
+                # Keep the strongest evidence for each distinct value.
+                votes[value] = max(votes.get(value, 0.0), conf)
+
+        if field == "risk_flags":
+            # Set-valued: a flag visible on any page is present on the packet,
+            # so union rather than vote. 'none' is the absence of evidence and
+            # must not outvote an actual flag.
+            real = {v: c for v, c in votes.items() if v != "none"}
+            if real:
+                merged = sorted({f for v in real for f in v.split("|")})
+                resolved[field] = ("|".join(merged), min(real.values()))
+                agreement[field] = 1.0
+            else:
+                resolved[field] = ("none", votes.get("none", 0.7))
+                agreement[field] = 1.0
+            continue
+
+        if not votes:
+            resolved[field] = ("", 0.0)
+            agreement[field] = 0.0
+            continue
+
+        if field in FREETEXT_FIELDS:
+            best = _resolve_freetext(field, per_page, page_is_native)
+        else:
+            best = max(votes, key=lambda v: votes[v])
+        supporting = sum(
+            1 for page in per_page if page.get(field, ("", 0.0))[0] == best
+        )
+        producing = sum(1 for page in per_page if page.get(field, ("", 0.0))[0])
+        agreement[field] = supporting / producing if producing else 0.0
+        # Disagreement between pages is genuine uncertainty: damp the value's
+        # confidence by how much of the evidence actually backs it.
+        resolved[field] = (best, round(votes[best] * (0.5 + 0.5 * agreement[field]), 4))
+
+    # A visible manual-correction note outranks every form field it names
+    # (FIELD_MANUAL.md trusted-evidence order), so it is applied last, over the
+    # resolved record rather than per page: the note sits on one page but
+    # corrects the packet. Only quarantined text is excluded, and that never
+    # reaches `visible_text` in the first place.
+    for field, (value, conf) in extract_corrections(packet.visible_text, policy).items():
+        resolved[field] = (value, conf)
+        agreement[field] = 1.0
+
+    return resolved, agreement
+
+
+def build_case(case_id: str, fields: dict[str, tuple[str, float]]) -> Case:
+    """Assemble a Case from extracted fields.
+
+    Single source of truth on purpose. This was duplicated in
+    scripts/fit_runtime_posteriors.py, and the copies drifted the moment the
+    adjudicator-note field was added: the fitter assigned terminals without it
+    while the runtime assigned them with it, so every posterior was fitted
+    against the wrong key. Both paths call this now.
+    """
+    def v(name: str) -> str:
+        return fields.get(name, ("", 0.0))[0]
+
+    arrival = v("arrival_date")
+    return Case(
+        case_id=case_id,
+        applicant_name=v("applicant_name"),
+        species_code=v("species_code"),
+        home_world=v("home_world"),
+        visa_class=v("visa_class"),
+        sponsor_id=v("sponsor_id") or SENTINEL_SPONSOR,
+        arrival_date=arrival,
+        declared_purpose=v("declared_purpose"),
+        risk_flags=v("risk_flags") or "none",
+        fee_status=v("fee_status"),
+        # The field manual routes a missing or hidden-only arrival date to
+        # NEEDS_REVIEW, so provenance travels with the value.
+        arrival_date_trusted=bool(arrival),
+        receipt_date=v("receipt_date"),
+        adjudicator_finding=v("adjudicator_finding"),
+        # The raw code travels on the Case; whether it constitutes a valid
+        # hardship waiver for this visa class is decided in Policy.
+        waiver_code=v("waiver_code"),
+        has_visible_hardship_waiver=bool(v("waiver_code")),
+        has_diplomatic_note=bool(v("diplomatic_note")),
+        has_clean_biohazard_check=bool(v("biohazard_clean")),
+    )
+
+
+def _process(pdf_path: str, case_id: str) -> dict:
+    policy, posteriors = _POLICY, _POSTERIORS
+    packet = load_packet(pdf_path, case_id)
+
+    if packet.error:
+        return _fallback_row(case_id, packet.error)
+
+    fields, _agreement = _extract_packet(packet, policy)
+    if not fields:
+        # No readable page. Falling through would build an all-empty Case, which
+        # reaches the `clean` terminal and adjudicates APPROVED — the single
+        # worst outcome available (-4). Bail to NEEDS_REVIEW instead.
+        return _fallback_row(case_id, "no readable text on any page")
+
+    def val(name: str) -> str:
+        return fields.get(name, ("", 0.0))[0]
+
+    def conf(name: str) -> float:
+        return fields.get(name, ("", 0.0))[1]
+
+    case = build_case(case_id, fields)
+    arrival = case.arrival_date
+    terminal = policy.terminal(case)
+    posterior = posterior_for(posteriors, evidence_key(terminal, fields), terminal)
+    label, confidence, _ = decide(posterior)
+
+    # Confidence is reported exactly as decide() returns it: P(emitted label is
+    # correct), which is the Brier-optimal report (see mib/decide.py).
+    #
+    # An earlier build multiplied it by an extraction-evidence factor
+    # (0.35 + 0.65 * evidence). That was measured and removed: it cost 1.07
+    # calibration points on the 1,000-case training set (Brier 0.1519 -> 0.1253,
+    # calibration 13.92 -> 14.99 of 20).
+    #
+    # Two reasons it hurt. First, extraction evidence is *already* in the
+    # posterior — `evidence_key` buckets each terminal by how well the decisive
+    # fields read, so multiplying by evidence again double-counts it. Second,
+    # the evaluator scores confidence against whether the adjudication was
+    # correct, so shrinking toward 0 is only right when low evidence means
+    # likely-wrong; measured accuracy at the lowest evidence decile is 0.68, not
+    # 0. Shrinking a correct 0.9 call to 0.3 turns a 0.01 Brier term into 0.49.
+    #
+    # Fitted alternatives were tried and lost under 5-fold CV: binned
+    # recalibration of the posterior scored 14.89 and a 2-D
+    # confidence-by-evidence table 14.75, both below the unmodified 14.99. The
+    # posterior needs no calibration model on top of it.
+    confidence = round(max(0.02, min(0.99, confidence)), 4)
+
+    return {
+        "case_id": case_id,
+        "applicant_name": case.applicant_name,
+        "species_code": case.species_code,
+        "home_world": case.home_world,
+        "visa_class": case.visa_class,
+        "sponsor_id": case.sponsor_id,
+        "arrival_date": arrival or SENTINEL_DATE,
+        "declared_purpose": case.declared_purpose,
+        "risk_flags": case.risk_flags,
+        "fee_status": case.fee_status if case.fee_status else "unknown",
+        "adjudication": label,
+        "confidence": confidence,
+    }
+
+
+def _fallback_row(case_id: str, reason: str) -> dict:
+    """A schema-valid row for a packet we could not read at all.
+
+    NEEDS_REVIEW is the correct answer for an unreadable packet and also the
+    highest-expected-value one: it scores 2 raw points against any truth,
+    versus 0 for omitting and -4 for a wrong APPROVED.
+    """
+    print(f"warn: {case_id}: {reason}", file=sys.stderr)
+    return {
+        "case_id": case_id,
+        "applicant_name": "", "species_code": "", "home_world": "",
+        "visa_class": "", "sponsor_id": SENTINEL_SPONSOR,
+        "arrival_date": SENTINEL_DATE, "declared_purpose": "",
+        "risk_flags": "none", "fee_status": "unknown",
+        "adjudication": "NEEDS_REVIEW", "confidence": 0.05,
+    }
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        print(f"usage: {argv[0]} <input_pdf_dir> <output_path>", file=sys.stderr)
+        return 2
+    input_dir, output_path = Path(argv[1]), Path(argv[2])
+
+    pdfs = sorted(input_dir.glob("*.pdf"))
+    if not pdfs:
+        print(f"error: no PDFs under {input_dir}", file=sys.stderr)
+        return 1
+
+    here = Path(__file__).resolve().parent.parent
+    policy_path = str(here / "rules" / "policy.yaml")
+    posteriors_path = str(here / "rules" / "posteriors.json")
+
+    # Match the scoring container's 4 vCPU; never exceed it, since oversubscribing
+    # costs more in contention than it gains.
+    workers = min(4, os.cpu_count() or 1)
+
+    # Rows stream to the output file the moment they complete, so an external
+    # hard kill at any point still leaves a valid, scoreable partial file —
+    # the scorer can only score output that exists. On success the file is
+    # rewritten sorted via an atomic replace, so a completed run stays
+    # byte-identical regardless of completion order.
+    rows: dict[str, dict] = {}
+    stalled = False
+    # No pool `with`-block: its exit joins workers, and a worker stuck past its
+    # alarm (e.g. hung inside C code that never returns to the interpreter)
+    # would block that join forever.
+    pool = ProcessPoolExecutor(
+        max_workers=workers, initializer=_init_worker,
+        initargs=(policy_path, posteriors_path),
+    )
+    futures = {pool.submit(process_one, str(p)): p for p in pdfs}
+    pending = set(futures)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w") as live:
+
+        def emit(row: dict) -> None:
+            rows[row["case_id"]] = row
+            live.write(json.dumps({k: row[k] for k in FIELD_ORDER}) + "\n")
+            live.flush()
+
+        while pending:
+            done, pending = wait(pending, timeout=STALL_TIMEOUT_S,
+                                 return_when=FIRST_COMPLETED)
+            if not done:
+                # Nothing finished for a whole stall window: every remaining
+                # future is wedged behind workers that will never come back.
+                # Emit the honest answer for those cases and stop waiting.
+                stalled = True
+                for fut in pending:
+                    fut.cancel()
+                    emit(_fallback_row(futures[fut].stem,
+                                       f"no worker progress in {STALL_TIMEOUT_S:.0f}s"))
+                break
+            for fut in done:
+                path = futures[fut]
+                try:
+                    row = fut.result()
+                except Exception as exc:  # a dead worker must not lose the case
+                    row = _fallback_row(path.stem,
+                                        f"worker died: {type(exc).__name__}: {exc}")
+                emit(row)
+
+    tmp_path = output_path.with_name(output_path.name + ".tmp")
+    with open(tmp_path, "w") as fh:
+        for case_id in sorted(rows):
+            fh.write(json.dumps({k: rows[case_id][k] for k in FIELD_ORDER}) + "\n")
+    os.replace(tmp_path, output_path)
+
+    missing = len(pdfs) - len(rows)
+    print(f"wrote {len(rows)} rows to {output_path}"
+          + (f"  ** {missing} MISSING **" if missing else "  (0 missing)"), file=sys.stderr)
+    if stalled:
+        # A wedged worker also blocks the interpreter's atexit join of the
+        # pool. The output is complete and flushed; exit without the join.
+        sys.stderr.flush()
+        os._exit(0)
+    pool.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
