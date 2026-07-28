@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mib.decide import decide, expected_points
+from mib.extract import _extract_name
 from mib.normalize import normalize_date, normalize_flags, normalize_id, snap_enum
 
 SPECIES = ["ALPHA_DRACONIAN", "ANDROMEDAN", "AQUARIAN_MANTIS", "ARCTURIAN",
@@ -215,44 +216,60 @@ class PosteriorBackoffTests(unittest.TestCase):
 
 
 class ApplicantNameTests(unittest.TestCase):
-    """Regression tests for applicant_name extraction.
+    """`applicant_name` must never return a neighbouring field's label.
 
-    The extractor matches Title Case runs of 2-3 tokens, which also matches
-    form field labels like "Species Code" and "Home World". When the actual
-    name value is missing or the window points at the wrong place, these
-    labels were incorrectly extracted as applicant names.
+    It is the only open-vocabulary field, so there is no vocabulary to check a
+    candidate against, and `_NAME_RE` accepts 2-3 Title Case tokens — the exact
+    shape of `Species Code`. When the name value is blank the window slides onto
+    the next label and returns it as an applicant.
+
+    Measured on the submitted validation predictions: 136 of 4,690 non-blank
+    names started with a label word. No true training name contains one in any
+    position, so rejection costs nothing measurable.
     """
 
-    def test_field_labels_are_rejected(self):
-        from mib.extract import _extract_name, _candidate_windows, LABELS
-        from mib.ingest import Word
+    def test_intact_field_labels_are_rejected(self):
+        from mib.extract import _extract_name
+        for label in ("Species Code", "Home World", "Visa Class",
+                      "Sponsor Id", "Arrival Date", "Fee Status"):
+            name, conf = _extract_name(f"Applicant Name:\n{label}")
+            self.assertEqual(name, "", f"{label!r} is a label, not an applicant")
+            self.assertEqual(conf, 0.0)
 
-        # Simulate a window containing only a field label after the applicant name anchor
-        def line(y: float, text: str, x0: float = 10.0) -> list[Word]:
-            words, x = [], x0
-            for token in text.split():
-                words.append(Word(text=token, x0=x, top=y, x1=x + len(token) * 5, bottom=y + 10))
-                x += len(token) * 5 + 4
-            return words
+    def test_ocr_damaged_labels_are_rejected(self):
+        """The half an exact-match rule misses.
 
-        # Create a page with applicant name label followed by Species Code label
-        words = (line(10, "Applicant Name:") + line(24, "Species Code"))
-        text = "Applicant Name: Species Code"
-
-        # Extract should return empty, not "Species Code"
-        name, conf = _extract_name(text, words)
-        self.assertEqual(name, "", f"Should reject 'Species Code' as a name, got '{name}'")
+        These are verbatim from the 1,000-packet training run: OCR mangles the
+        label, so the result equals no known label but is just as wrong.
+        """
+        for damaged in ("Species Home Workt", "Species Observed Match",
+                        "Home Coda", "Visa Ciess", "Species He Code",
+                        "World Wolf-"):
+            name, _ = _extract_name(f"Applicant Name:\n{damaged}")
+            self.assertEqual(name, "", f"{damaged!r} is damaged label text")
 
     def test_real_names_still_extract(self):
-        from mib.extract import _extract_name
-
-        # Real applicant names should still work
-        for text in ["Applicant Name: Zed Zarnax",
-                     "Name: Veerix Xanvara",
-                     "Applicant: Solix Qorquell"]:
+        """The over-rejection guard: the alien name vocabulary must survive."""
+        for text, want in (("Applicant Name: Zed Zarnax", "Zed Zarnax"),
+                           ("Name: Veerix Xanvara", "Veerix Xanvara"),
+                           ("Applicant: Solix Qorquell", "Solix Qorquell"),
+                           ("Applicant Name: Tekmora Ixovara", "Tekmora Ixovara")):
             name, conf = _extract_name(text)
-            self.assertNotEqual(name, "", f"Should extract name from '{text}'")
-            self.assertGreater(conf, 0.8, f"Should have high confidence for '{name}'")
+            self.assertEqual(name, want)
+            self.assertGreater(conf, 0.8)
+
+    def test_a_label_does_not_shadow_a_real_name_later_on_the_page(self):
+        """Rejection must continue the scan, not abandon it."""
+        name, conf = _extract_name(
+            "Species Code\nApplicant Name: Miranax Mirakesh")
+        self.assertEqual(name, "Miranax Mirakesh")
+
+    def test_attestation_fallback_still_reached_past_a_label(self):
+        """A rejected labelled candidate must not block the prose fallback."""
+        name, conf = _extract_name(
+            "Applicant Name:\nSpecies Code\n"
+            "Sponsor SPN-6818 attests that Arikesh Nextari is expected on Earth.")
+        self.assertEqual(name, "Arikesh Nextari")
 
 
 if __name__ == "__main__":

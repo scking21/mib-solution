@@ -17,6 +17,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 import pdfplumber
+from rapidfuzz import fuzz
 
 # Non-stroking colour within this distance of white, on a white page, is
 # invisible. All measured injections used exactly this carrier.
@@ -96,17 +97,64 @@ DOC_AUTHORITY: dict[str, int] = {
 DEFAULT_AUTHORITY = 6
 
 
+# Fuzzy fallback for the exact patterns above. Measured cause: of 1,089 pages
+# that the exact matcher left as `other`, a 102-page sample was **100% OCR'd**,
+# and their titles read `Manual Adiudicater Note`, `Sponsor Attestaton Letter`,
+# `PORM B-%`, `FORM |-8090` — the same damage the field-label extractor already
+# forgives via `_fuzzy_label_windows`. An all-or-nothing title match throws away
+# a page's authority for a single substituted character.
+#
+# Each entry is the most distinctive token of the title, never a generic one:
+# `note`, `form`, and `letter` appear across several document types, so
+# anchoring on them would mistype pages rather than recover them. Digits are
+# kept as anchors where they exist (`8090`, `13`) because OCR damages letters
+# far more readily than it damages numerals in these renders.
+_DOC_ANCHORS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("adjudicator_note", ("adjudicator",)),
+    ("intake_form", ("8090",)),
+    ("biometric_slip", ("biometric",)),
+    ("sponsor_attestation", ("attestation",)),
+    ("registry_extract", ("registry",)),
+    ("fee_receipt", ("receipt",)),
+)
+# Substitution keeps a word's length so `ratio` stays high (`Adiudicater` vs
+# `Adjudicator` = 82); truncation destroys it but leaves a clean substring, which
+# `partial_ratio` catches. Both metrics are needed for the same reason the label
+# matcher needs both. Set high: a mistype promotes a page's authority, so the
+# failure mode of being too loose is worse than staying `other`.
+_TITLE_FUZZY_MIN = 80
+_TITLE_PARTIAL_MIN = 90
+
+
 def classify_page(text: str) -> str:
     """Name a page's document type from its printed title.
 
     Only the first few lines are considered: a title identifies the page, but
     the same words appearing in body prose ("see the sponsor attestation") must
     not retype it.
+
+    Exact match first, so a clean page is classified by its literal title and
+    the fuzzy pass can only ever rescue a page that would otherwise be `other`.
     """
     head = "\n".join((text or "").splitlines()[:4])
     for name, pattern in _DOC_PATTERNS:
         if pattern.search(head):
             return name
+
+    words = re.findall(r"[A-Za-z0-9]{3,}", head)
+    for name, anchors in _DOC_ANCHORS:
+        for anchor in anchors:
+            for word in words:
+                w, a = word.casefold(), anchor.casefold()
+                if w == a:
+                    return name
+                # Length guard: `partial_ratio` scores any short string highly
+                # against a long one, so a stray `13` must not become a slip.
+                if abs(len(w) - len(a)) > 3:
+                    continue
+                if (fuzz.ratio(w, a) >= _TITLE_FUZZY_MIN
+                        or fuzz.partial_ratio(w, a) >= _TITLE_PARTIAL_MIN):
+                    return name
     return "other"
 
 

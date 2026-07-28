@@ -362,19 +362,154 @@ the memo and any reader can tell manual-given from inferred at a glance.
 ### The document path was already covered, and the measurement said so
 
 `sponsor_revoked_by_document` has always been declared on `Case` and read by
-`is_revoked_sponsor`, but nothing ever set it. Before wiring it up, the eight
-training packets whose visible text states a revocation were checked against the
-current output:
+`is_revoked_sponsor`, but nothing ever set it. A corpus sweep found 18 packets
+whose *visible* text states a revocation — 8 in the native text layer, the other
+10 only after OCR:
 
 ```text
-Finding: DENIED. Reason: Revoked sponsor: SPN-XXXX.        6 packets
-Finding: NEEDS_REVIEW. Reason: Revoked sponsor: SPN-XXXX.  2 packets
+Finding: DENIED. Reason: Revoked sponsor: SPN-XXXX.          6
+Reason: Revoked sponsor: SPN-XXXX.                           2
+Finding: NEEDS_REVIEW. Reason: Revoked sponsor: SPN-XXXX.    2
+Revoked sponser: SPN-XXXX.                                   1
+Reasar:: Revoked sponges; SPN-O007.                          1
+... and six further OCR-damaged variants
 ```
 
-Every one of the eight already scores a full 8/8 — the revocation sentence sits
-on a Manual Adjudicator Note, and the rank-1 note terminal fires first and gets
-them right. Implementing the document path would have moved nothing on the public
-set. Recorded here so the next reader does not re-derive it.
+Two things came out of reading the variants rather than assuming them. First,
+**the noun is damaged more often than not** — `sponsor`, `sponser`, `sponges` —
+while `revoked` survived intact in all 18, so the parser anchors on the verb and
+wildcards the noun. Spelling the noun correctly would have missed three packets.
+
+Second, and the reason this earns nothing: **every packet that states a
+revocation also carries a `Finding:` beside it.** Re-extracting all of them
+measured 0 packets where the document path is the deciding evidence; the rank-1
+note terminal fires first and all 15 checked score a full 8/8 already. The path
+is implemented for the private case where a revocation is stated without a
+finding, and because `rules/policy.yaml` already promised revocations were read
+from documents when they were not. Recorded here so the next reader does not
+re-derive it, and so nobody mistakes it for a scoring change.
+
+## Rejected: higher-resolution OCR of the fee region
+
+`fee_status` is the worst-performing scored field (60.6% accurate, 341 packets
+where nothing was extracted), which made region-of-interest OCR on the fee
+receipt look like the largest single prize on the board. It is not a prize. All
+341 failures were bucketed by asking where the value actually lives:
+
+```text
+ABSENT     299   no page in the packet mentions a fee at all
+BARE        27   a fee label appears with nothing usable after it
+LABELLED    15   a label with a value that failed to snap  <- the only candidates
+```
+
+**88% of the misses are packets with no fee evidence whatsoever.** No OCR setting
+recovers a value that was never printed. And the 15 remaining candidates do not
+survive inspection either — seven of them read literally `OBSCURED`, which is the
+document *stating* that the field is unreadable, and most of the rest are noise
+(`Fr`, `ll`, `per`, `osc`, `gon`). Exactly one, `carved` on MIB-000034, is a real
+recoverable OCR miss.
+
+A `qwen3-vl:8b` pass at 300 dpi confirmed both halves independently — a different
+modality, so it fails differently from Tesseract. On MIB-000034 it read
+`FEE_STATUS: waived` where Tesseract produced `carved`, proving the value is
+legible and the miss is genuine. On nine of ten other probed packets it found no
+fee page to read at all. (Development instrument only; no model runs at
+inference — see EVALUATION.md:70.)
+
+So the ceiling on the whole fee-OCR programme is one or two packets, not the
+2.72 classification points a naive reading of the accuracy table suggests. The
+`unknown` fee bucket is large because the fee is genuinely absent, and the real
+scorer excludes unrecoverable fields from a case's maximum where the public
+labels do not.
+
+**The threshold was left alone deliberately.** Catching `carved` (67 against
+`waived`) means dropping `snap_enum`'s floor below 70, and the same relaxation
+makes `pald` — which already scores `paid` 75 against `unpaid` 68 — far more
+likely to resolve the wrong way. Trading a paid/unpaid confusion for one waived
+recovery is a bad trade in a scheme that charges -4 for a false approval.
+
+## Mostly rejected: region OCR for risk flags
+
+The same triage, the same answer. 202 packets extracted `none` where truth
+carries a flag:
+
+```text
+ABSENT     181   no flag label anywhere in the packet's visible text
+LABELLED    21   a flags label with something after it
+```
+
+Of the 21, four are the document announcing its own damage
+(`[RISK PANEL MISSING]`, `[FISK PANEL = ING]`), three read `=none` while truth
+says otherwise, and most of the rest are noise (`|`, `@`, `-_`, `r~|`, `| Lz.`).
+The genuinely recoverable set is about four packets, all of the same shape —
+`bometncs`, `ile metnes`, `Begible_bicmatrics.` for `illegible_biometrics`.
+
+So the ~2.9 classification points that the flag accuracy table appears to offer
+are, like the fee points, mostly not on the page.
+
+### What the triage did surface: damage markers are not `none`
+
+`[RISK PANEL MISSING]` is the packet stating that its risk evidence is
+unavailable. Defaulting that to `risk_flags = none` is a category error — missing
+evidence is not evidence of absence — and for this field it is the difference
+between hedging and approving, because a `none` flows through to `clean` and
+`clean|full` approves at 0.67.
+
+A native-text sweep found 35 packets carrying an explicit marker:
+
+```text
+[NAME CUT OUT]        23
+[DATE WASHED OUT]      8
+[PURPOSE ILLEGIBLE]    7
+[FEE STATUS OBSCURED]  3
+[RISK PANEL MISSING]   1
+```
+
+The native count understates it — most damaged pages need OCR, and the OCR pass
+found four risk-panel markers in a 202-packet sample alone. Marking these fields
+untrusted rather than absent is the remaining piece of this thread and is
+recorded as open work rather than claimed: it is worth an estimated 0.1–0.2
+points on the public set, and rather more as private-test insurance, since a
+marker is the one case where the pipeline can *know* it is blind.
+
+## Rejected: relaxing the non-DIP waiver rule
+
+A promising-looking hypothesis, killed by measurement. The policy treats a
+visible `DIP-WAIVER` on a non-DIP visa as no waiver at all, sending the packet to
+the `fee_waived_nondip` hedge. `DIP-WAIVER` is the only waiver code in the corpus
+(106 packets, every visa class), so reading its *name* as DIP-specific looked
+like over-interpretation, and a clean subset of 20 true approvals seemed to be
+sitting there waiting.
+
+It is not. Over the 45 packets that actually reach the terminal, truth is
+20 APPROVED / 7 DENIED / 18 NEEDS_REVIEW, and the three available policies score:
+
+```text
+emit APPROVED       150 raw
+emit DENIED          74 raw
+emit NEEDS_REVIEW   198 raw      <- current behaviour
+```
+
+Approving the population **loses 48 raw points**. The rule is already right.
+
+The 20-approval subset is real, but it is the subset whose nine scored fields
+are all extracted correctly — which is knowable only with the answer key. Four
+runtime-visible signals were tested for whether they recover it, split at their
+medians: minimum scored-field confidence, mean page agreement, fraction of pages
+OCR'd, and quarantined character count. **Every split still prefers
+NEEDS_REVIEW on both sides.** Agreement and quarantine volume are constant across
+the whole population and separate nothing at all.
+
+The oracle bound is worth stating because it says where the points really live:
+selecting the all-correct subset with the labels and approving it gains 78 raw
+(0.78 points). That is not a policy gain available at runtime — it is a
+restatement of "extract those packets correctly," which is the fee and flag ROI
+work, not a waiver rule.
+
+General lesson, since this is the second time it has come up: **a population
+selected by conditioning on extraction correctness will always look cleaner than
+any rule can make it.** Estimates computed on an all-fields-correct subset are
+upper bounds on an oracle, not forecasts of a change.
 
 ## Adjudicator note — rank-1 evidence
 

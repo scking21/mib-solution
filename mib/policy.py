@@ -87,6 +87,10 @@ class Policy:
         v = spec["vocab"]
         self.disqualifying_flags = set(v["disqualifying_flags"])
         self.review_flags = set(v["review_flags"])
+        # Terminals where the manual states a requirement the packet does not
+        # meet, so approval is off the table regardless of what the posterior
+        # says. See the `never_approve_terminals` block in rules/policy.yaml.
+        self.never_approve = set(spec.get("never_approve_terminals", []))
         self.revoked_sponsors = set(v["revoked_sponsors"])
         # Held separately from the manual's list so provenance stays visible in
         # code as well as in the memo; both sets revoke identically.
@@ -104,6 +108,12 @@ class Policy:
     def load(cls, path: Path | str = DEFAULT_POLICY_PATH) -> "Policy":
         with open(path) as fh:
             return cls(yaml.safe_load(fh))
+
+    def allowed_labels(self, terminal: str) -> tuple[str, ...]:
+        """Labels the policy permits at this terminal, for `decide`."""
+        if terminal in self.never_approve:
+            return ("DENIED", "NEEDS_REVIEW")
+        return ("APPROVED", "DENIED", "NEEDS_REVIEW")
 
     # --- predicates -----------------------------------------------------
     # Each returns True when the case belongs to that terminal. Names are

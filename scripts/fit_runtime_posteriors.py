@@ -79,6 +79,10 @@ def main() -> int:
     ap.add_argument("--k", type=int, default=5)
     args = ap.parse_args()
 
+    # `_POLICY` is only initialised inside worker processes; the CV and report
+    # loops below run in the parent, so they need their own instance.
+    policy = Policy.load()
+
     truth = {r["case_id"]: r["adjudication"]
              for r in csv.DictReader(open(args.labels, newline=""))}
     pdfs = sorted(Path(args.pdf_dir).glob("*.pdf"))
@@ -118,7 +122,11 @@ def main() -> int:
         post = fit_both([triples[i] for i in idx if i not in hs])
         for i in held:
             key, terminal, t = triples[i]
-            label, conf, _ = decide(posterior_for(post, key, terminal))
+            # Same policy constraint the runtime applies, or the CV would
+            # report a score for a pipeline that does not exist.
+            label, conf, _ = decide(
+                posterior_for(post, key, terminal), policy.allowed_labels(terminal)
+            )
             raw += POINTS[t][label]
             briers.append((conf - (1.0 if t == label else 0.0)) ** 2)
             cm[(t, label)] += 1
@@ -142,7 +150,7 @@ def main() -> int:
         if key not in final:
             continue  # below MIN_SUPPORT; backs off to its terminal at runtime
         p = final[key]
-        label, conf, _ = decide(p)
+        label, conf, _ = decide(p, policy.allowed_labels(key.split("|")[0]))
         print(f"  {key:30} {count:5}  {p['APPROVED']:6.3f} {p['DENIED']:6.3f} "
               f"{p['NEEDS_REVIEW']:6.3f}  -> {label} @ {conf:.2f}")
 

@@ -359,6 +359,7 @@ def extract_fields(text: str, policy, words=None) -> dict[str, tuple[str, float]
     # --- policy evidence documents ---
     out["diplomatic_note"] = _extract_diplomatic_note(text)
     out["biohazard_clean"] = _extract_biohazard_clean(text)
+    out["revoked_sponsor_stated"] = _extract_revoked_sponsor(text)
 
     # --- free text ---
     out["applicant_name"] = _extract_name(text, words)
@@ -407,6 +408,44 @@ _BIO_CLEAN_RE = re.compile(
 
 def _extract_biohazard_clean(text: str) -> tuple[str, float]:
     return ("clean", 0.9) if _BIO_CLEAN_RE.search(text) else ("", 0.0)
+
+
+# "Reason: Revoked sponsor: SPN-2718." — the manual says other revoked sponsors
+# may appear, so a packet that *states* a revocation must be able to act on it
+# without the id being on any list. The separator is loose because OCR turns the
+# colon into a period as readily as it drops it.
+#
+# Measured caveat, recorded so this is not mistaken for a scoring win: all eight
+# training packets carrying this sentence put it on a Manual Adjudicator Note
+# beside an explicit `Finding:`, so the rank-1 note terminal already decides them
+# correctly and this parser changes nothing on the public set. It exists for the
+# private case where a revocation is stated without a finding beside it — and
+# because `rules/policy.yaml` already promises revocations are read from
+# documents, which was not true until now.
+# The noun is deliberately a wildcard. Over the 18 training packets carrying this
+# sentence, OCR renders it `sponsor`, `sponser`, and `sponges` — the word is
+# damaged as often as not, while `revoked` survived every time. Anchoring on the
+# intact verb plus a well-formed id, and then requiring in `build_case` that the
+# id match this packet's own sponsor, is a tighter filter than spelling the noun
+# correctly ever was.
+_REVOKED_SPONSOR_RE = re.compile(
+    r"revoked\s+\S{4,10}?\W{0,3}\s*(SPN[\s.\-]?[0-9OIlSB]{4})", re.I
+)
+
+
+def _extract_revoked_sponsor(text: str) -> tuple[str, float]:
+    """The sponsor id a visible revocation statement names, if any.
+
+    Returns the id only; whether it revokes *this* packet is decided in
+    `build_case`, which requires it to match the packet's own resolved sponsor.
+    That match is the safety property: a stray or injected id cannot revoke a
+    sponsor it does not name, and this parser can never invent one.
+    """
+    m = _REVOKED_SPONSOR_RE.search(text)
+    if not m:
+        return "", 0.0
+    value, conf = normalize_id(m.group(1), "SPN", 4)
+    return (value, min(conf, 0.95)) if value else ("", 0.0)
 
 
 _WAIVER_RE = re.compile(r"Waiver\s*Code\s*:?\s*([A-Z0-9\-/]{2,24})", re.I)
@@ -528,12 +567,34 @@ _ATTEST_RE = re.compile(
 PROSE_NAME_CONF = 0.85
 
 
-# Known form field labels that can match the name pattern but are never applicant names.
-# Measured: 65 training predictions incorrectly captured these when the name field was empty.
-_FIELD_LABEL_SET = frozenset(
-    lab for labels in LABELS.values() for lab in labels
-    if len(lab.split()) >= 2  # multi-word labels only (the trap set)
+# Every word appearing in any field label. `applicant_name` is the only
+# open-vocabulary field, so it is the only one with no vocabulary to check a
+# candidate against — and `_NAME_RE` matches 2-3 Title Case tokens, which is
+# exactly the shape of a neighbouring label. When the name value is blank or
+# unreadable, the window slides onto the next label and "Species Code" is
+# returned as an applicant.
+#
+# Rejecting on the whole label string is not enough: OCR damages labels as
+# readily as values, and the damaged forms — `Species Home Workt`, `Home Coda`,
+# `Species Observed Match` — are not equal to any label but are just as wrong.
+# Matching on any constituent word catches both.
+#
+# Measured on the 1,000 training labels: no true applicant name contains any of
+# these words in any position, so this rejects nothing the corpus relies on. The
+# name vocabulary is invented two-part alien names (`Solix Qorquell`), which do
+# not collide with English form terms. A rejected candidate is not fatal either
+# — the scan continues to the next window and then to the attestation sentence,
+# and a blank simply widens the posterior rather than asserting a wrong name.
+_LABEL_WORDS = frozenset(
+    word
+    for labels in LABELS.values() for label in labels
+    for word in label.split()
 )
+
+
+def _is_label_text(candidate: str) -> bool:
+    """True when a name candidate is really form furniture."""
+    return any(word.casefold() in _LABEL_WORDS for word in candidate.split())
 
 
 def _extract_name(text: str, words=None) -> tuple[str, float]:
@@ -544,6 +605,9 @@ def _extract_name(text: str, words=None) -> tuple[str, float]:
     are already line-bounded; string windows are cut at the first newline so a
     value can never absorb the following label.
 
+    Candidates that are themselves label text are skipped rather than returned,
+    and the scan continues — see `_LABEL_WORDS`.
+
     Falls back to the sponsor-attestation sentence when no label anchors on the
     page at all.
     """
@@ -551,8 +615,7 @@ def _extract_name(text: str, words=None) -> tuple[str, float]:
         line = window.split("\n", 1)[0]
         if m := _NAME_RE.search(line):
             candidate = m[1].strip()
-            # Reject if the match is a known field label (e.g., "Species Code").
-            if candidate.lower() not in _FIELD_LABEL_SET:
+            if not _is_label_text(candidate):
                 return candidate, 0.9
     if m := _ATTEST_RE.search(text):
         return " ".join(m[1].split()), PROSE_NAME_CONF

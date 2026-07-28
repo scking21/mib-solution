@@ -174,3 +174,29 @@ cascade:
     predicate: is_med3_no_clean_check # check; none is visible in the packet
   - terminal: clean                   # fallthrough
     predicate: always
+
+# Terminals whose defining condition is *missing required evidence*, where the
+# manual states a positive requirement that the packet does not satisfy. The EV
+# layer may hedge or deny at these terminals but may not approve.
+#
+# [manual+judgement] MED-3 "requires clean biohazard check". No packet ever
+# states one, so `med3_no_check` is by construction the set of MED-3 packets
+# whose required check is absent — the manual's own reading is that this is not
+# approvable. Measured, the fitted posterior disagrees: after the revoked-sponsor
+# decontamination the bucket sits at 0.61 APPROVED (32 A / 10 D / 9 R over 51
+# packets) and the EV rule would approve it for +0.69 classification points.
+#
+# That +0.69 was declined deliberately. It buys 10 of the pipeline's 20
+# catastrophic false approvals, it is worth only ~0.5 net once the calibration
+# gain from hedging is counted, and it is a bet that the public 63%-approved
+# MED-3 mix holds privately on a posterior fitted from 51 cases. Every
+# runtime-visible split of the bucket was tested — biometric-slip presence,
+# registry extract, page count, OCR fraction, extraction completeness,
+# quarantine volume, fee status — and none separates it; the only "winning"
+# splits were label-fitted cells of one to nine cases that the 25-case support
+# floor would discard anyway. See docs/RECON.md.
+#
+# This is a rule, not a tuned threshold: the posterior below it stays honest and
+# the constraint is stated here where a reviewer can see and disagree with it.
+never_approve_terminals:
+  - med3_no_check

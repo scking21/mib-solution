@@ -45,18 +45,28 @@ def expected_points(posterior: dict[str, float], pred: str) -> float:
     return sum(posterior.get(t, 0.0) * POINTS[t][pred] for t in CLASSES)
 
 
-def decide(posterior: dict[str, float]) -> tuple[str, float, dict[str, float]]:
+def decide(
+    posterior: dict[str, float], allowed: tuple[str, ...] | None = None
+) -> tuple[str, float, dict[str, float]]:
     """Choose the label maximising expected classification points.
 
     Returns (label, confidence, per-label expected points). Confidence is
     P(label is correct) = posterior[label], NOT the expected-value margin —
     the evaluator's Brier term compares confidence against correctness.
+
+    `allowed` restricts which labels the policy permits for this terminal. It is
+    a *policy* constraint, deliberately kept out of the posterior: the fitted
+    probabilities keep describing what the training data actually did, and the
+    memo can state plainly that a rule, not a tuned number, forbade the label.
+    Folding the constraint into the posterior instead would hide a judgement
+    call inside what looks like a measurement.
     """
     evs = {pred: expected_points(posterior, pred) for pred in CLASSES}
+    candidates = tuple(allowed) if allowed else CLASSES
     # Deterministic tie-break: prefer the more conservative label so a tie can
     # never resolve into the -4 bucket.
     order = {"NEEDS_REVIEW": 0, "DENIED": 1, "APPROVED": 2}
-    label = min(CLASSES, key=lambda p: (-evs[p], order[p]))
+    label = min(candidates, key=lambda p: (-evs[p], order[p]))
     return label, float(posterior.get(label, 0.0)), evs
 
 

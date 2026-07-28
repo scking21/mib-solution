@@ -322,6 +322,14 @@ def build_case(case_id: str, fields: dict[str, tuple[str, float]]) -> Case:
         has_visible_hardship_waiver=bool(v("waiver_code")),
         has_diplomatic_note=bool(v("diplomatic_note")),
         has_clean_biohazard_check=bool(v("biohazard_clean")),
+        # A stated revocation only revokes the sponsor it names. Requiring the
+        # match against this packet's own resolved id is what keeps a stray or
+        # injected `Revoked sponsor: SPN-9999` from denying an unrelated
+        # applicant — and means the parser can never revoke by inventing an id.
+        sponsor_revoked_by_document=bool(
+            v("revoked_sponsor_stated")
+            and v("revoked_sponsor_stated") == v("sponsor_id")
+        ),
     )
 
 
@@ -349,7 +357,7 @@ def _process(pdf_path: str, case_id: str) -> dict:
     arrival = case.arrival_date
     terminal = policy.terminal(case)
     posterior = posterior_for(posteriors, evidence_key(terminal, fields), terminal)
-    label, confidence, _ = decide(posterior)
+    label, confidence, _ = decide(posterior, policy.allowed_labels(terminal))
 
     # Confidence is reported exactly as decide() returns it: P(emitted label is
     # correct), which is the Brier-optimal report (see mib/decide.py).

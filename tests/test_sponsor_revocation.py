@@ -14,6 +14,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from mib.cli import _extract_packet, build_case
+from mib.ingest import Packet, Page
 from mib.policy import Case, Policy
 
 LABELS = (
@@ -78,6 +80,92 @@ class RevokedSponsorTests(unittest.TestCase):
             set(),
             self.policy.revoked_sponsors & self.policy.inferred_revoked_sponsors,
         )
+
+class DocumentStatedRevocationTests(unittest.TestCase):
+    """The visible-text path: `Reason: Revoked sponsor: SPN-2718.`"""
+
+    def setUp(self):
+        self.policy = Policy.load()
+
+    def extract(self, *pages):
+        packet = Packet("MIB-TEST", "memory.pdf", pages=list(pages))
+        fields, _ = _extract_packet(packet, self.policy)
+        return fields
+
+    def test_stated_id_is_recovered_with_either_separator(self):
+        for line in (
+            "Finding: DENIED. Reason: Revoked sponsor: SPN-2718.",
+            "Reason: Revoked sponsor. SPN-2718.",          # OCR turns ':' into '.'
+            "reason: revoked sponsor SPN-2718",            # and drops it entirely
+        ):
+            with self.subTest(line=line):
+                fields = self.extract(Page(1, text=f"Manual Adjudicator Note\n{line}"))
+                self.assertEqual(fields["revoked_sponsor_stated"][0], "SPN-2718")
+
+    def test_ocr_damage_to_the_noun_does_not_lose_the_revocation(self):
+        # Real variants observed across the 18 training packets that state a
+        # revocation: the noun is corrupted far more often than the verb.
+        for line in (
+            "Revoked sponser: SPN-2718.",
+            "Reasar:: Revoked sponges; SPN-2718.",
+            "Reason: Revoked sponsor. SPN-2718. SCAN TAB",
+        ):
+            with self.subTest(line=line):
+                fields = self.extract(Page(1, text=f"Manual Adjudicator Note\n{line}"))
+                self.assertEqual(fields["revoked_sponsor_stated"][0], "SPN-2718")
+
+    def test_a_revocation_with_no_readable_id_revokes_nothing(self):
+        fields = self.extract(Page(
+            1, text="Manual Adjudicator Note\nSponsor ID: SPN-2718\nRessor: Revoked sponsor. SPN",
+        ))
+        self.assertEqual(fields["revoked_sponsor_stated"][0], "")
+        self.assertFalse(build_case("MIB-TEST", fields).sponsor_revoked_by_document)
+
+    def test_matching_id_revokes_and_a_mismatched_one_does_not(self):
+        for stated, sponsor, expected in (
+            ("SPN-2718", "SPN-2718", True),
+            ("SPN-9999", "SPN-2718", False),
+        ):
+            with self.subTest(stated=stated, sponsor=sponsor):
+                fields = self.extract(Page(
+                    1,
+                    text=(
+                        "Manual Adjudicator Note\n"
+                        f"Sponsor ID: {sponsor}\n"
+                        f"Reason: Revoked sponsor: {stated}"
+                    ),
+                ))
+                case = build_case("MIB-TEST", fields)
+                self.assertEqual(case.sponsor_revoked_by_document, expected)
+
+    def test_an_unlisted_sponsor_is_revoked_by_its_own_document(self):
+        # The whole point: this id is on neither list, public or inferred.
+        fields = self.extract(Page(
+            1,
+            text=(
+                "Manual Adjudicator Note\n"
+                "Sponsor ID: SPN-5555\n"
+                "Reason: Revoked sponsor: SPN-5555"
+            ),
+        ))
+        case = build_case("MIB-TEST", fields)
+        case.visa_class = "XW-1"
+        self.assertTrue(self.policy.is_revoked_sponsor(case))
+
+    def test_a_quarantined_revocation_never_reaches_the_extractor(self):
+        fields = self.extract(Page(
+            1,
+            text="Manual Adjudicator Note\nSponsor ID: SPN-5555",
+            quarantined="Reason: Revoked sponsor: SPN-5555",
+            reasons=["white_text"],
+        ))
+        self.assertEqual(fields["revoked_sponsor_stated"][0], "")
+        self.assertFalse(build_case("MIB-TEST", fields).sponsor_revoked_by_document)
+
+
+class DerivationRuleTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = Policy.load()
 
     @unittest.skipUnless(LABELS.exists(), "training labels not available")
     def test_committed_inferred_list_matches_the_stated_derivation(self):
