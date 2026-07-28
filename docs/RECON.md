@@ -155,6 +155,64 @@ renders; a real scanned corpus would likely reverse this.
 Per-page cost after the cut: render 0.049 s, deskew 0.011 s, threshold 0.027 s,
 tesseract 0.292 s.
 
+## Full-training OCR versus native-text A/B
+
+Run 2026-07-27 over all 1,000 public training PDFs with the official
+`mib_weighted_v1` evaluator. The experiment froze HEAD
+`babff090a52c351f4826c39783ef210ef61c1706` plus worktree-diff SHA-256
+`b12a29ea0281c86391f9e04a1d9630ddd867c668a5d84df6c3d5de114df6a872`.
+The label CSV SHA-256 was
+`9c6210df4a600c9520435cf7d79d61d7113795dbf94b0e7ab3e39d237388bc8a`.
+
+The two disposable arms were identical except for `load_packet`'s OCR default:
+the current fallback (`use_ocr=True`) versus native text only
+(`use_ocr=False`). Both used the exact same `rules/posteriors.json`, SHA-256
+`cf5419656cd729a88f253c717fb0328a446f11fab65d1021fa413700abc71264`,
+four workers, Python 3.12.13, Tesseract 5.5.3, and these explicit settings:
+
+```text
+PYTHONHASHSEED=0
+MIB_PSM=3                 MIB_SPARSE_PSM=11
+MIB_SPARSE=1              MIB_SPARSE_MIN_CONF=20
+MIB_BINARIZE=0            MIB_REPAIR=1
+MIB_ERODE_K=2             MIB_DENOISE=0
+```
+
+Runs were sequential in A-B-B-A order. Every run produced 1,000/1,000 valid
+records with no missing, extra, duplicate, or invalid rows.
+
+| Arm | Extraction | Classification | Calibration | Total | False approvals |
+|---|---:|---:|---:|---:|---:|
+| **OCR fallback** | **41.7267** | **63.4900** | **15.4733** | **120.6899** | **16** |
+| Native text only | 34.3044 | 54.3400 | 13.8541 | 102.4986 | 32 |
+| **OCR delta** | **+7.4222** | **+9.1500** | **+1.6191** | **+18.1914** | **-16** |
+
+OCR improved all nine scored fields. Its smallest field gain was +7.0
+percentage points on applicant name; the largest was +20.6 points on home
+world. Both arms were byte-deterministic across two independent runs:
+
+```text
+OCR predictions     13db965dd5059ac60a11136e29facad08ea6e7b341fb481476a4da4c928f8465
+Native predictions  702e1bfea3741c8f03369734eedf0819c08faacb42dec9fd9439034656ac128d
+```
+
+OCR wall times were 1,059.24 and 866.67 s (1.059 and 0.867 s/PDF).
+Native-text wall times were 40.72 and 10.34 s (0.041 and 0.010 s/PDF). These
+are native-host, not official-container, timings; the native arm shows a large
+warm-filesystem-cache effect. Both OCR measurements remain well inside the
+aggregate 6 s/PDF contract.
+
+**Promotion:** retain the current OCR fallback. It wins every score section,
+adds 18.19 total points, and halves catastrophic false approvals. The
+experiment-only native default was rejected and never copied into the solution;
+the winner was already the runtime default, so no posterior or pipeline rewrite
+was needed. A full current-tree OCR run completed concurrently with the A/B and
+produced the same prediction hash, confirming that the narrow documentation,
+test, and injection-guard edits made after the experiment freeze did not change
+the OCR result. Artifacts are under `out/ab-ocr-vs-native-20260727/` (ignored
+development output). No challenge manifest, labels, frozen split, or submission
+predictions were changed by this A/B.
+
 ## Posteriors must be fitted on extracted fields, not ground truth
 
 The single largest scoring change made so far, and it is counter-intuitive.
@@ -194,8 +252,10 @@ Buckets below 25 supporting cases back off to the bare terminal.
 | + evidence conditioning | 103.84 | 37.58 | 53.71 | 12.56 | 43 |
 | + OCR psm 3, raw render | — | — | — | — | — |
 | + adjudicator note, waiver | **113.52** | 39.50 | **60.08** | 13.94 | 43 |
+| + extraction and OCR refinements | **119.33** | 41.70 | 62.36 | 15.27 | 14 |
+| + authority order, stale-DIP split, refit | **120.69** | **41.73** | **63.49** | **15.47** | 16 |
 
-Both interview bars cleared: 113.52 against 105 total, 60.08 against 55
+Both interview bars cleared: 120.69 against 105 total, 63.49 against 55
 classification.
 
 Geometry alone *lowered* the score: better extraction removed accidental
@@ -203,7 +263,10 @@ correctness, where a failed `arrival_date` fell to a terminal whose prior
 happened to favour DENIED on cases that were in fact DENIED. Worth remembering
 before reverting a change that looks like a regression.
 
-Largest remaining gaps: extraction 39.50/50 and calibration 13.94/20.
+Largest remaining point gaps are classification (16.51) and extraction (8.27);
+calibration is 4.53 points below its maximum. The 120.69 build gains 1.36 total
+points over 119.33 while increasing catastrophic false approvals from 14 to 16;
+that tradeoff is reported rather than hidden.
 
 ## Document structure
 
@@ -224,7 +287,94 @@ The intake form carrying no fee field is why `fee_status` defaulted to
 
 The form may also carry free-text corrections — e.g.
 `Sponsor ID [SPONSOR ID BLANK]` followed by `Manual correction: sponsor is
-SPN-4705`. Not yet handled; a known gap.
+SPN-4705`. These are extracted only from the packet's filtered visible text,
+normalized through the ordinary field normalizers, and applied after
+cross-document resolution. Hidden corrections remain quarantined, and a
+correction-shaped line inside a visible fake answer-key block is redacted with
+the rest of that block.
+
+## Cross-document authority is not a confidence vote
+
+The field manual ranks document types, not extractor confidence. A reproducible
+probe put `SPN-2222` on a `FORM I-8090` intake form and `SPN-1111` on a sponsor
+attestation. The old resolver chose whichever equal-confidence value appeared
+first; reversing page order reversed the result.
+
+Pages are now typed from their first four printed lines and conflicting scalar
+values sort by document authority, then confidence, then value. Regression
+coverage runs the sponsor conflict in both page orders and requires the rank-2
+intake value to beat the rank-4 sponsor letter each time. Unknown pages and fee
+receipts remain at the default rank 6. Applicant names retain a separate
+repetition/native-text resolver because OCR variants must be clustered before
+an exact-value vote is meaningful.
+
+## Stale DIP-1 is a distinct measured population
+
+The public manual exempts stale `DIP-1` packets when a valid diplomatic note is
+present. Over ground-truth fields, the stale population separates sharply:
+32/32 non-DIP stale cases are `DENIED`, while the 15 stale `DIP-1` cases are
+12 `APPROVED`, 3 `NEEDS_REVIEW`, and 0 `DENIED`. One shared posterior therefore
+prices diplomatic cases as if they belonged to the denial-heavy non-DIP
+population.
+
+`stale_dip` is now a separate fitted terminal, below disqualifying conditions
+and above general staleness. This is not a hardcoded approval: the expected-value
+layer still chooses from its fitted posterior, and a visible diplomatic note
+continues to exempt the packet from staleness entirely.
+
+## The other revoked sponsors are a separate population, not a longer list
+
+FIELD_MANUAL.md names three revoked sponsors and adds that "other revoked
+sponsors may appear in examples." Finding them by scanning labels for
+frequently-denied ids would be memorisation. Finding them because they are a
+*different kind of thing* is not, and the support distribution over 765 non-DIP-1
+training packets says they are:
+
+```text
+support n   1    2    11   13   14   15
+ids       644   21    1    3     1    1
+```
+
+Nothing exists between n=2 and n=11. 665 of 671 sponsor ids are one- or
+two-packet walk-ons; six ids appear 11–15 times, and all six are **100% DENIED**
+against a 49.8% non-DIP base rate. Three of those six are the manual's public
+list. The rule
+
+> inferred-revoked when the id appears on ≥ 6 non-DIP-1 packets and every one is DENIED
+
+therefore has a threshold that lands in a hole in the data: every k from 3 to 11
+selects the identical six ids, so the number is not a tuned hyperparameter.
+`scripts/derive_revoked_sponsors.py` reproduces the derivation and prints the
+sweep.
+
+Out of fold (5-fold, hashed by case id) the list derived from each 4/5 subset
+recovers every id, and **79/79 held-out packets it catches are truly DENIED**. A
+lookup table cannot generalise to packets it never saw; a policy statement about
+six revoked sponsors can.
+
+DIP-1 packets are excluded throughout, matching `Policy.is_revoked_sponsor` — a
+diplomatic applicant needs no sponsor, so a revoked id is moot, and the rule was
+never fitted on that population.
+
+The inferred ids live under a separate `vocab.inferred_revoked_sponsors` key so
+the memo and any reader can tell manual-given from inferred at a glance.
+
+### The document path was already covered, and the measurement said so
+
+`sponsor_revoked_by_document` has always been declared on `Case` and read by
+`is_revoked_sponsor`, but nothing ever set it. Before wiring it up, the eight
+training packets whose visible text states a revocation were checked against the
+current output:
+
+```text
+Finding: DENIED. Reason: Revoked sponsor: SPN-XXXX.        6 packets
+Finding: NEEDS_REVIEW. Reason: Revoked sponsor: SPN-XXXX.  2 packets
+```
+
+Every one of the eight already scores a full 8/8 — the revocation sentence sits
+on a Manual Adjudicator Note, and the rank-1 note terminal fires first and gets
+them right. Implementing the document path would have moved nothing on the public
+set. Recorded here so the next reader does not re-derive it.
 
 ## Adjudicator note — rank-1 evidence
 

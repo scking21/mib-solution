@@ -34,6 +34,35 @@ vocab:
     - SPN-0139
     - SPN-4040
 
+  # [inferred] The "other revoked sponsors" the manual says may appear. Derived
+  # by a stated rule, not hand-picked, and reproducible with
+  # `scripts/derive_revoked_sponsors.py`:
+  #
+  #     a sponsor id is inferred-revoked when it appears on >= 6 non-DIP-1
+  #     packets and every one of them is DENIED
+  #
+  # This is a policy statement about a separate population, not id memorisation,
+  # and three measurements say so:
+  #
+  #   * Support over 765 non-DIP-1 packets is bimodal with an empty band between:
+  #     644 ids appear once, 21 appear twice, then NOTHING until n=11, 13, 13,
+  #     13, 14, 15 — exactly six ids, three of them the public list above. Every
+  #     threshold from 3 to 11 selects the identical set, so the rule is not
+  #     tuned; the threshold sits in a hole in the data.
+  #   * All six are 100% DENIED against a 49.8% non-DIP base rate. Eleven
+  #     consecutive denials at that rate is a ~0.05% coincidence, six times over.
+  #   * Out of fold (5-fold, hashed by case id): the list derived from each 4/5
+  #     subset recovers every id, and 79/79 held-out packets it catches are
+  #     truly DENIED. A lookup table cannot generalise to packets it never saw.
+  #
+  # Kept as a separate key from the public list so the memo, and anyone reading
+  # this file, can tell exactly which ids came from the manual and which from
+  # inference.
+  inferred_revoked_sponsors:
+    - SPN-2718   # n=13, 13 DENIED
+    - SPN-7331   # n=14, 14 DENIED
+    - SPN-9090   # n=11, 11 DENIED
+
   # [inferred] Home-world embargo. Only 13 distinct home worlds exist, so this
   # generalizes as a policy list rather than memorizing cases.
   #   TRAPPIST-1e   32/32 DENIED, all 32 carry the planetary_embargo flag
@@ -122,6 +151,15 @@ cascade:
     predicate: is_fee_unpaid
   - terminal: revoked_sponsor         # [manual] public list only
     predicate: is_revoked_sponsor
+  # [measured] The staleness population splits completely by visa class over
+  # ground-truth fields: 32/32 non-DIP stale cases are DENIED, while the 15
+  # stale DIP-1 cases are 12 APPROVED / 3 NEEDS_REVIEW / 0 DENIED. The manual's
+  # own escape hatch ("except DIP-1 packets with a valid diplomatic note")
+  # points the same way; the note is simply not recoverable from most packets.
+  # Sharing one posterior forced the denial-heavy majority onto a population
+  # with no denials in it.
+  - terminal: stale_dip
+    predicate: is_stale_dip
   - terminal: stale_application       # [manual] date rule
     predicate: is_stale
   - terminal: fee_unknown             # [manual] 44/44 NEEDS_REVIEW

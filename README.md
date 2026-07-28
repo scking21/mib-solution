@@ -1,120 +1,121 @@
 # MIB Doc Challenge — offline adjudication pipeline
 
-Reads a directory of multi-page PDF case packets and emits one adjudication per
-packet: nine extracted fields, an APPROVED / DENIED / NEEDS_REVIEW decision, and a
-calibrated confidence.
+An offline, CPU-only pipeline for the [MIB Doc Challenge](https://github.com/8090-inc/mib-doc-challenge).
+It reads a directory of PDF case packets and writes one JSONL prediction per
+packet: nine extracted fields, an `APPROVED` / `DENIED` / `NEEDS_REVIEW`
+decision, and a calibrated confidence.
 
-Runs fully offline on CPU. No LLM, VLM, or network call at inference time.
+No LLM, VLM, API, or network call is used at runtime.
 
-**119.33 / 150** on the 1,000-case public training set, scored with the
-challenge's own `scripts/evaluate.py`:
+## Measured result
+
+Scored on all 1,000 public training packets with the organizer's
+`scripts/evaluate.py`:
 
 | Section | Score |
-|---|---|
-| Field extraction | 41.70 / 50 |
-| Classification | 62.36 / 80 |
-| Confidence calibration | 15.27 / 20 |
-| **Total** | **119.33 / 150** |
-| Catastrophic false approvals | 14 |
+|---|---:|
+| Field extraction | 41.73 / 50 |
+| Classification | 63.49 / 80 |
+| Confidence calibration | 15.47 / 20 |
+| **Total** | **120.69 / 150** |
+| Catastrophic false approvals | 16 |
 
-0.82 s/PDF over the 5,000-case validation set against a 6 s budget. 0.86 GiB
-image against a 4 GiB cap. Two independent runs are byte-identical.
+The run produced 1,000 valid records with no missing, extra, duplicate, or
+schema-invalid cases.
 
-## Run it
+## Build and run offline
 
 ```bash
 docker build --platform linux/amd64 -t mib-submission .
 
-docker run --rm --network none \
-  --cpus 4 --memory 8g --pids-limit 512 \
-  --read-only --tmpfs /tmp:rw,nosuid,nodev,size=2g \
-  -v /path/to/pdfs:/data/pdfs:ro \
-  -v /path/to/out:/data/out:rw \
-  mib-submission /data/pdfs /data/out/predictions.jsonl
+mkdir -p /tmp/mib-output
+docker run --rm \
+  --network none \
+  --cpus 4 \
+  --memory 8g \
+  --pids-limit 512 \
+  --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,size=2g \
+  --mount type=bind,src="/path/to/pdfs",dst=/input,readonly \
+  --mount type=bind,src="/tmp/mib-output",dst=/output \
+  mib-submission /input /output/predictions.jsonl
 ```
 
-`--platform linux/amd64` is load-bearing: this builds on arm64 but the graders run
-x86_64, and an arm64-only image scores zero.
+The image accepts exactly two arguments:
 
-Locally, without Docker:
+```text
+<input_pdf_dir> <output_predictions_path>
+```
+
+`--platform linux/amd64` matters when building on an Arm host because the
+grader runs x86-64. The container writes temporary files only under `/tmp` and
+final output only at the requested path, so it runs with a read-only root
+filesystem.
+
+For local development:
 
 ```bash
-python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
-./.venv/bin/python -m mib.cli <input_pdf_dir> <output_path>
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+./.venv/bin/python -m mib.cli <input_pdf_dir> <output_predictions_path>
 ```
 
-Needs Tesseract and Poppler on `PATH` for the OCR fallback.
+Tesseract and Poppler must be on `PATH` for the OCR fallback.
 
-## How it works
+## Design
 
-Five stages. The design driver is that this corpus actively fights extraction:
-22.4% of packets carry an injected fake answer key whose *field values are 93.2%
-correct* but whose *adjudication is 0% correct*. Trusting hidden text is therefore
-rewarded on the extraction score and punished at −4 on classification. The bait
-and the punishment sit on different scoring axes.
+The corpus contains adversarial and damaged documents, so the pipeline separates
+evidence recovery from decision-making:
 
-| Module | Responsibility |
-|---|---|
-| `mib/ingest.py` | Parse PDFs and enforce the trust boundary. Every glyph is classified visible or quarantined at parse time — white-on-white, sub-2pt, outside the page crop — and downstream code only ever sees visible text. Visible answer keys are redacted too, since the field manual lists them as untrusted regardless of how they are rendered. |
-| `mib/ocr.py` | OCR fallback, gated behind a text-sufficiency check (71.7% of pages parse without it). Three unioned passes: baseline `--psm 3`, an eroded render that reconnects stroke-damaged glyphs, and a sparse `--psm 11` pass for speckled forms that psm 3 discards as picture blocks. Unioned rather than substituted because each is strictly better on some pages. |
-| `mib/extract.py` | Per-field extraction. Distinctive closed enums are scanned page-wide; ambiguous vocabularies need label anchoring ("paid" is a substring of "unpaid"). Fuzzy matching repairs OCR damage in both values and labels. Handles manual-correction notes and sponsor-attestation prose explicitly. |
-| `mib/normalize.py` | Value normalizers — dates, `SPN-NNNN` ids with digit-lookalike repair, enum snapping, flag sets. |
-| `mib/policy.py` | The adjudication cascade: ~11 named terminals, one predicate each, ordered declaratively in `rules/policy.yaml` so the policy can be audited line by line against the field manual. |
-| `mib/decide.py` | Expected-value decision layer. Argmax is the wrong rule under an asymmetric matrix where a false approval costs −4 and a hedge pays 2. |
-| `mib/cli.py` | Orchestration: parallel workers, per-PDF timeout, streaming output, cross-page field resolution. |
+- `mib/ingest.py` enforces the trust boundary. White-on-white, tiny, off-crop,
+  and fake-answer-key text is quarantined before extraction. Multi-line visible
+  answer keys are removed as bounded blocks.
+- Pages are typed from their printed titles. Conflicting values resolve using
+  the field manual's authority order—adjudicator note, intake form, biometric
+  slip, sponsor attestation, registry extract—before confidence or page order.
+- `mib/ocr.py` runs three unioned Tesseract passes only on pages whose visible
+  text layer is insufficient.
+- `mib/extract.py` and `mib/normalize.py` use label geometry, bounded fuzzy
+  repair, field vocabularies, and explicit handling for manual corrections and
+  sponsor-attestation prose.
+- `mib/policy.py` evaluates the declarative cascade in `rules/policy.yaml`.
+  `mib/decide.py` chooses the action with the highest expected challenge score,
+  accounting for the asymmetric false-approval penalty.
+- Runtime posteriors in `rules/posteriors.json` are fitted on the pipeline's own
+  extracted fields, so confidence reflects observed extraction failures rather
+  than an assumption of perfect transcription.
 
-### Why expected value, not argmax
+The measurements behind these choices, including rejected approaches, are in
+[`docs/RECON.md`](docs/RECON.md).
 
-Writing p, q, r for P(APPROVED), P(DENIED), P(NEEDS_REVIEW):
+## Reproduce checks
 
-```
-EV(APPROVED)     = 8p − 4q + r
-EV(DENIED)       =      8q + r
-EV(NEEDS_REVIEW) = 2p + 2q + 8r
-```
-
-NEEDS_REVIEW is a paid hedge worth 25% credit, and APPROVED carries a 12-point
-downside swing relative to being correct. Class posteriors are fitted per
-terminal and conditioned on how much decisive evidence was actually recovered —
-that conditioning is what stops the rule approving packets it merely failed to
-read. Reported confidence is the posterior mass on the chosen class, which is the
-Brier-optimal report against the evaluator's Brier term.
-
-## Reproduce
+From this repository, with the challenge repository at
+`../mib-doc-challenge`:
 
 ```bash
-make policy    # cross-validate the cascade on ground-truth fields
-make score     # build the image, run it over the training set, score it
-make validate  # check predictions.jsonl against the submission format
 ./.venv/bin/python -m unittest discover -s tests
+make policy
+make score
+make validate
 ```
 
-`scripts/fit_runtime_posteriors.py` refits the class posteriors on the pipeline's
-*own* extracted fields rather than ground truth, so the decision layer prices its
-own extraction failures. `docs/RECON.md` records the measured corpus facts every
-design decision was based on.
+`make score` builds the `linux/amd64` image, runs it with no network and a
+read-only root under the published resource limits, validates the output, and
+scores it with the public evaluator.
 
 ## Repository layout
 
+```text
+mib/            runtime pipeline
+rules/          policy cascade and fitted posteriors
+run.sh          container entrypoint
+Dockerfile      offline linux/amd64 image
+scripts/        profiling and fitting tools
+tests/          unit and adversarial regression tests
+docs/RECON.md   measured corpus and policy facts
 ```
-mib/            pipeline package (ships in the image)
-rules/          policy.yaml cascade + fitted posteriors.json (ships)
-run.sh          container entrypoint (ships)
-Dockerfile      linux/amd64 build
-scripts/        development tooling — fitting, profiling (does NOT ship)
-tests/          unit and regression tests (does NOT ship)
-docs/RECON.md   measured corpus facts behind the design
-```
 
-The image copies only `mib/`, `rules/`, and `run.sh`.
-
-## Notes
-
-Development used local and hosted models as **analysis instruments only** — to
-read rendered pages and find what deterministic OCR was missing. Everything they
-surfaced was turned into deterministic code. No model of any kind runs in the
-shipped pipeline.
-
-No validation answers are hardcoded, no lookup tables are keyed to case ids, and
-no absolute paths appear in the runtime path. Case ids in source comments record
-which packet motivated a measurement; no behaviour depends on them.
+Only `mib/`, `rules/`, `run.sh`, and their pinned runtime dependencies are
+copied into the image. No validation answers, case-id lookup tables, private
+data, or absolute development paths are included.

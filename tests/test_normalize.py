@@ -214,5 +214,46 @@ class PosteriorBackoffTests(unittest.TestCase):
         self.assertEqual(posterior_for(table, "nope|full", "nope")["APPROVED"], .3)
 
 
+class ApplicantNameTests(unittest.TestCase):
+    """Regression tests for applicant_name extraction.
+
+    The extractor matches Title Case runs of 2-3 tokens, which also matches
+    form field labels like "Species Code" and "Home World". When the actual
+    name value is missing or the window points at the wrong place, these
+    labels were incorrectly extracted as applicant names.
+    """
+
+    def test_field_labels_are_rejected(self):
+        from mib.extract import _extract_name, _candidate_windows, LABELS
+        from mib.ingest import Word
+
+        # Simulate a window containing only a field label after the applicant name anchor
+        def line(y: float, text: str, x0: float = 10.0) -> list[Word]:
+            words, x = [], x0
+            for token in text.split():
+                words.append(Word(text=token, x0=x, top=y, x1=x + len(token) * 5, bottom=y + 10))
+                x += len(token) * 5 + 4
+            return words
+
+        # Create a page with applicant name label followed by Species Code label
+        words = (line(10, "Applicant Name:") + line(24, "Species Code"))
+        text = "Applicant Name: Species Code"
+
+        # Extract should return empty, not "Species Code"
+        name, conf = _extract_name(text, words)
+        self.assertEqual(name, "", f"Should reject 'Species Code' as a name, got '{name}'")
+
+    def test_real_names_still_extract(self):
+        from mib.extract import _extract_name
+
+        # Real applicant names should still work
+        for text in ["Applicant Name: Zed Zarnax",
+                     "Name: Veerix Xanvara",
+                     "Applicant: Solix Qorquell"]:
+            name, conf = _extract_name(text)
+            self.assertNotEqual(name, "", f"Should extract name from '{text}'")
+            self.assertGreater(conf, 0.8, f"Should have high confidence for '{name}'")
+
+
 if __name__ == "__main__":
     unittest.main()

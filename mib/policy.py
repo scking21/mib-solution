@@ -88,6 +88,9 @@ class Policy:
         self.disqualifying_flags = set(v["disqualifying_flags"])
         self.review_flags = set(v["review_flags"])
         self.revoked_sponsors = set(v["revoked_sponsors"])
+        # Held separately from the manual's list so provenance stays visible in
+        # code as well as in the memo; both sets revoke identically.
+        self.inferred_revoked_sponsors = set(v.get("inferred_revoked_sponsors", []))
         self.embargoed_worlds = {_norm(w) for w in v["embargoed_worlds"]}
         self.fee_exempt_visa = {_norm(x) for x in v["fee_exempt_visa"]}
         self.transit_visa = {_norm(x) for x in v["transit_visa"]}
@@ -167,10 +170,35 @@ class Policy:
         return _norm(c.fee_status) == "unpaid" and not self._waiver_is_valid(c)
 
     def is_revoked_sponsor(self, c: Case) -> bool:
-        # DIP-1 applicants need no sponsor at all, so a revoked id is moot.
+        # DIP-1 applicants need no sponsor at all, so a revoked id is moot. The
+        # inferred list is derived over non-DIP-1 packets only for the same
+        # reason, so the exemption has to come first here too.
         if _norm(c.visa_class) in self.fee_exempt_visa:
             return False
-        return c.sponsor_id in self.revoked_sponsors or c.sponsor_revoked_by_document
+        return (
+            c.sponsor_id in self.revoked_sponsors
+            or c.sponsor_id in self.inferred_revoked_sponsors
+            or c.sponsor_revoked_by_document
+        )
+
+    def is_stale_dip(self, c: Case) -> bool:
+        """A stale DIP-1 packet, split out from the general staleness terminal.
+
+        The manual already exempts "DIP-1 packets with a valid diplomatic note",
+        and `is_stale` honours that — but the note is almost never recoverable
+        from a packet, so in practice every stale DIP-1 falls through to the
+        general rule and gets the denial-heavy posterior fitted on the other
+        visa classes. Over ground-truth fields the population separates
+        completely: 32/32 non-DIP stale cases are DENIED, while the 15 DIP-1
+        stale cases are 12 APPROVED / 3 NEEDS_REVIEW / **0 DENIED**.
+
+        This is a separate fitted terminal, not a hardcoded "approve stale
+        DIP-1": if a private packet carries denied stale DIP-1s, the posterior
+        moves and the EV layer follows it.
+        """
+        if _norm(c.visa_class) not in self.fee_exempt_visa:
+            return False
+        return self.is_stale(c)
 
     def is_stale(self, c: Case) -> bool:
         # "stale if arrival date is more than 180 days before packet receipt,
@@ -254,6 +282,7 @@ TERMINALS = [
     "embargoed_world",
     "fee_unpaid",
     "revoked_sponsor",
+    "stale_dip",
     "stale_application",
     "fee_unknown",
     "arrival_date_missing",

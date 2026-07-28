@@ -84,6 +84,41 @@ class PolicyRoutingTests(unittest.TestCase):
             "embargoed_world",
         )
 
+    # --- staleness x visa class -----------------------------------------
+
+    def test_stale_dip_is_its_own_terminal(self):
+        # Over ground-truth fields the stale population contains zero denied
+        # DIP-1 cases and thirty-two denied non-DIP ones; one shared posterior
+        # priced the DIP-1s as denials.
+        self.assertEqual(
+            self.terminal(visa_class="DIP-1", arrival_date="2025-07-26"),
+            "stale_dip",
+        )
+
+    def test_stale_non_dip_unchanged(self):
+        self.assertEqual(
+            self.terminal(visa_class="XW-1", arrival_date="2025-07-26"),
+            "stale_application",
+        )
+
+    def test_diplomatic_note_exempts_stale_dip_entirely(self):
+        # The manual's own escape hatch still wins over the new terminal.
+        self.assertEqual(
+            self.terminal(visa_class="DIP-1", arrival_date="2025-07-26",
+                          has_diplomatic_note=True),
+            "clean",
+        )
+
+    def test_current_dip_is_not_stale(self):
+        self.assertEqual(self.terminal(visa_class="DIP-1"), "clean")
+
+    def test_stale_dip_does_not_outrank_a_disqualifying_flag(self):
+        self.assertEqual(
+            self.terminal(visa_class="DIP-1", arrival_date="2025-07-26",
+                          risk_flags="active_warrant"),
+            "disqualifying_flag",
+        )
+
     # --- waiver typing --------------------------------------------------
 
     def test_dip_waiver_on_non_dip_visa_is_not_a_basis(self):

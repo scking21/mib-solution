@@ -31,7 +31,7 @@ from rapidfuzz import fuzz
 
 from .decide import decide, posterior_for
 from .extract import extract_corrections, extract_fields
-from .ingest import load_packet
+from .ingest import DEFAULT_AUTHORITY, load_packet
 from .policy import Case, Policy
 
 # Sentinels for values that could not be recovered from trusted evidence.
@@ -207,6 +207,7 @@ def _extract_packet(packet, policy) -> tuple[dict[str, tuple[str, float]], dict[
     """
     per_page: list[dict[str, tuple[str, float]]] = []
     page_is_native: list[bool] = []
+    page_authority: list[int] = []
     for page in packet.pages:
         if not page.text.strip():
             continue
@@ -215,6 +216,10 @@ def _extract_packet(packet, policy) -> tuple[dict[str, tuple[str, float]], dict[
         # resolution can break a tie towards the page that cannot have
         # mis-read a character.
         page_is_native.append(not page.needs_ocr)
+        # FIELD_MANUAL.md ranks the *document*, not the confidence. Without
+        # this a sponsor attestation beat an intake form purely by appearing
+        # first, because equal-confidence votes fell through to dict order.
+        page_authority.append(page.authority)
 
     if not per_page:  # nothing readable; let the caller fall back
         return {}, {}
@@ -225,11 +230,14 @@ def _extract_packet(packet, policy) -> tuple[dict[str, tuple[str, float]], dict[
 
     for field in fields:
         votes: dict[str, float] = {}
-        for page in per_page:
+        # Best (lowest) document rank that asserted each distinct value.
+        rank: dict[str, int] = {}
+        for page, authority in zip(per_page, page_authority):
             value, conf = page.get(field, ("", 0.0))
             if value:
                 # Keep the strongest evidence for each distinct value.
                 votes[value] = max(votes.get(value, 0.0), conf)
+                rank[value] = min(rank.get(value, DEFAULT_AUTHORITY), authority)
 
         if field == "risk_flags":
             # Set-valued: a flag visible on any page is present on the packet,
@@ -253,7 +261,11 @@ def _extract_packet(packet, policy) -> tuple[dict[str, tuple[str, float]], dict[
         if field in FREETEXT_FIELDS:
             best = _resolve_freetext(field, per_page, page_is_native)
         else:
-            best = max(votes, key=lambda v: votes[v])
+            # Document authority first, confidence second. Sorting the values
+            # keeps the choice deterministic when both are equal, rather than
+            # leaving it to page order.
+            best = min(sorted(votes),
+                       key=lambda v: (rank[v], -votes[v]))
         supporting = sum(
             1 for page in per_page if page.get(field, ("", 0.0))[0] == best
         )

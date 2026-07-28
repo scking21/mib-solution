@@ -464,8 +464,13 @@ _CORRECTION_FIELDS = [
 CORRECTION_CONF = 0.95
 
 
-def extract_corrections(text: str, policy) -> dict[str, tuple[str, float]]:
+def extract_corrections(visible_text: str, policy) -> dict[str, tuple[str, float]]:
     """Field overrides stated by visible 'Manual correction:' notes.
+
+    The caller must pass the packet's filtered visible text, never raw PDF text
+    or quarantined carriers. Keeping that trust boundary explicit is what lets
+    `Manual correction: sponsor is SPN-4705` override a blank form field without
+    granting the same authority to hidden text or a redacted fake answer key.
 
     Values are pushed through the same normalizers as ordinary extraction — a
     corrected sponsor still has to satisfy `^SPN-[0-9]{4}$`, a corrected date
@@ -474,7 +479,7 @@ def extract_corrections(text: str, policy) -> dict[str, tuple[str, float]]:
     """
     out: dict[str, tuple[str, float]] = {}
     v = policy.spec["vocab"]
-    for m in _CORRECTION_RE.finditer(text):
+    for m in _CORRECTION_RE.finditer(visible_text):
         what = " ".join(m.group("what").split()).casefold()
         raw = m.group("value").strip()
         field = next((f for phrase, f in _CORRECTION_FIELDS if phrase in what), None)
@@ -523,6 +528,14 @@ _ATTEST_RE = re.compile(
 PROSE_NAME_CONF = 0.85
 
 
+# Known form field labels that can match the name pattern but are never applicant names.
+# Measured: 65 training predictions incorrectly captured these when the name field was empty.
+_FIELD_LABEL_SET = frozenset(
+    lab for labels in LABELS.values() for lab in labels
+    if len(lab.split()) >= 2  # multi-word labels only (the trap set)
+)
+
+
 def _extract_name(text: str, words=None) -> tuple[str, float]:
     """Applicant name — the only genuinely open-vocabulary field.
 
@@ -537,7 +550,10 @@ def _extract_name(text: str, words=None) -> tuple[str, float]:
     for window in _candidate_windows(text, words or [], LABELS["applicant_name"]):
         line = window.split("\n", 1)[0]
         if m := _NAME_RE.search(line):
-            return m[1].strip(), 0.9
+            candidate = m[1].strip()
+            # Reject if the match is a known field label (e.g., "Species Code").
+            if candidate.lower() not in _FIELD_LABEL_SET:
+                return candidate, 0.9
     if m := _ATTEST_RE.search(text):
         return " ".join(m[1].split()), PROSE_NAME_CONF
     return "", 0.0
