@@ -64,6 +64,7 @@ PROMPT_LINE_RE = re.compile(
 )
 
 TEXT_WEIGHTS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6)
+APPROVE_THRESHOLDS = (0.75, 0.80, 0.85, 0.90, 0.95)
 
 
 def sha256(path: Path) -> str:
@@ -195,6 +196,54 @@ def candidate_name(weight: float, *, shuffled: bool = False) -> str:
     return f"{prefix}_{weight:.1f}"
 
 
+def approve_candidate_name(
+    threshold: float,
+    *,
+    shuffled: bool = False,
+) -> str:
+    prefix = "shuffled_approve" if shuffled else "trusted_approve"
+    return f"{prefix}_{threshold:.2f}"
+
+
+def apply_review_approval_specialist(
+    predictions: list[str],
+    confidence: list[float],
+    model_probability: np.ndarray,
+    terminals: np.ndarray,
+    settled: np.ndarray,
+    threshold: float,
+    policy: Policy,
+) -> tuple[list[str], list[float], list[int]]:
+    """Let trusted text resolve only very-high-confidence review cases.
+
+    This specialist can never overturn a denial, touch a finding-settled case,
+    or emit a label forbidden by policy. Confidence follows the specialist's
+    probability for the emitted APPROVED label.
+    """
+    approved_pos = CLASSES.index("APPROVED")
+    denied_pos = CLASSES.index("DENIED")
+    review_pos = CLASSES.index("NEEDS_REVIEW")
+    out_predictions = list(predictions)
+    out_confidence = list(confidence)
+    changed: list[int] = []
+    for index, prediction in enumerate(predictions):
+        approved_probability = float(model_probability[index, approved_pos])
+        if (
+            prediction == "NEEDS_REVIEW"
+            and not settled[index]
+            and "APPROVED" in policy.allowed_labels(terminals[index])
+            and approved_probability >= threshold
+            and approved_probability
+            > float(model_probability[index, denied_pos])
+            and approved_probability
+            > float(model_probability[index, review_pos])
+        ):
+            out_predictions[index] = "APPROVED"
+            out_confidence[index] = approved_probability
+            changed.append(index)
+    return out_predictions, out_confidence, changed
+
+
 def paired_gate(
     candidate_rows: list[dict],
     baseline_rows: list[dict],
@@ -316,9 +365,22 @@ def main() -> int:
             candidate_name(weight, shuffled=True): []
             for weight in TEXT_WEIGHTS
         },
+        **{
+            approve_candidate_name(threshold): []
+            for threshold in APPROVE_THRESHOLDS
+        },
+        **{
+            approve_candidate_name(threshold, shuffled=True): []
+            for threshold in APPROVE_THRESHOLDS
+        },
     }
     per_repeat_predictions: dict[str, list[dict]] = {
         name: [] for name in result_rows
+    }
+    route_audits: dict[str, list[dict[str, int]]] = {
+        name: []
+        for name in result_rows
+        if "_approve_" in name
     }
     finding_changes = 0
 
@@ -435,23 +497,67 @@ def main() -> int:
                     }
                 )
 
+        for threshold in APPROVE_THRESHOLDS:
+            for shuffled, model_probability in (
+                (False, oof_text_model),
+                (True, oof_shuffled_model),
+            ):
+                name = approve_candidate_name(
+                    threshold,
+                    shuffled=shuffled,
+                )
+                prediction, confidence, changed = (
+                    apply_review_approval_specialist(
+                        base_prediction,
+                        base_confidence,
+                        model_probability,
+                        terminals_array,
+                        settled,
+                        threshold,
+                        policy,
+                    )
+                )
+                finding_changes += sum(
+                    settled[index]
+                    and prediction[index] != base_prediction[index]
+                    for index in range(len(y))
+                )
+                result_rows[name].append(metrics(y, prediction, confidence))
+                per_repeat_predictions[name].append(
+                    {
+                        "prediction": prediction,
+                        "confidence": confidence,
+                    }
+                )
+                changed_truth = Counter(str(y[index]) for index in changed)
+                route_audits[name].append(
+                    {
+                        "changed": len(changed),
+                        "truth_approved": changed_truth["APPROVED"],
+                        "truth_denied": changed_truth["DENIED"],
+                        "truth_review": changed_truth["NEEDS_REVIEW"],
+                    }
+                )
+
     summaries = {
         name: summarise(rows) for name, rows in result_rows.items()
     }
     baseline_rows = result_rows["base_blend"]
     gates = {
-        candidate_name(weight): paired_gate(
-            result_rows[candidate_name(weight)],
+        name: paired_gate(
+            result_rows[name],
             baseline_rows,
         )
-        for weight in TEXT_WEIGHTS
+        for name in result_rows
+        if name.startswith("trusted_")
     }
     negative_control_gates = {
-        candidate_name(weight, shuffled=True): paired_gate(
-            result_rows[candidate_name(weight, shuffled=True)],
+        name: paired_gate(
+            result_rows[name],
             baseline_rows,
         )
-        for weight in TEXT_WEIGHTS
+        for name in result_rows
+        if name.startswith("shuffled_")
     }
 
     safe = [
@@ -539,6 +645,7 @@ def main() -> int:
             "outer_seeds": [1000 + repeat for repeat in range(args.repeats)],
             "base_blend_weight": BLEND_WEIGHT,
             "text_weights": list(TEXT_WEIGHTS),
+            "approve_thresholds": list(APPROVE_THRESHOLDS),
             "mask_entities": args.mask_entities,
             "identity_audit": dict(identity_audit),
         },
@@ -549,6 +656,7 @@ def main() -> int:
         "paired_gates": gates,
         "negative_control_gates": negative_control_gates,
         "negative_control_passes": negative_control_passes,
+        "approval_route_audits": route_audits,
         "finding_changes": int(finding_changes),
         "chosen": {
             "name": chosen_name,
