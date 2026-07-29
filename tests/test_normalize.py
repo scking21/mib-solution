@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mib.decide import decide, expected_points
-from mib.extract import _extract_name
+from mib.extract import _extract_name, unique_visible_iso_date
 from mib.normalize import normalize_date, normalize_flags, normalize_id, snap_enum
 
 SPECIES = ["ALPHA_DRACONIAN", "ANDROMEDAN", "AQUARIAN_MANTIS", "ARCTURIAN",
@@ -67,6 +67,19 @@ class DateTests(unittest.TestCase):
         for raw in ("", "no date here", "2026-13-45", "99/99/9999"):
             self.assertEqual(normalize_date(raw), ("", 0.0), raw)
 
+    def test_one_visible_iso_date_can_be_recovered_without_its_label(self):
+        self.assertEqual(
+            unique_visible_iso_date("Antvel Date 2026-03-15"),
+            "2026-03-15",
+        )
+
+    def test_visible_iso_recovery_refuses_multiple_or_invalid_dates(self):
+        self.assertEqual(
+            unique_visible_iso_date("2026-03-15 versus 2026-04-15"),
+            "",
+        )
+        self.assertEqual(unique_visible_iso_date("2026-99-99"), "")
+
 
 class FlagTests(unittest.TestCase):
     def test_none_synonyms_collapse(self):
@@ -84,6 +97,29 @@ class FlagTests(unittest.TestCase):
     def test_unresolvable_parts_are_dropped_not_invented(self):
         value, _ = normalize_flags("active_warrant|zzzzzzzzz", FLAGS)
         self.assertEqual(value, "active_warrant")
+
+    def test_short_label_window_cannot_invent_a_long_flag(self):
+        from mib.extract import extract_fields
+        from mib.policy import Policy
+
+        value, _ = extract_fields(
+            "Review-only risk flag i i", Policy.load()
+        )["risk_flags"]
+
+        self.assertEqual(value, "none")
+
+    def test_explicit_risk_damage_markers_are_not_clean_evidence(self):
+        from mib.extract import has_risk_damage_marker
+
+        for text in (
+            "Observed flags: [RISK PANEL MISSING]",
+            "Observed flags: [RISK PANEL MISSING}",
+            "Observed flags: [FISK PANEL = ING]",
+            "Biometrics obscured",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(has_risk_damage_marker(text))
+        self.assertFalse(has_risk_damage_marker("Observed flags: none"))
 
 
 class IdTests(unittest.TestCase):
@@ -171,6 +207,71 @@ class AdjudicatorNoteTests(unittest.TestCase):
     def test_a_sample_denial_watermark_is_not_a_finding(self):
         from mib.extract import _extract_finding
         self.assertEqual(_extract_finding("SAMPLE DENIAL\nDENIED watermark"), ("", 0.0))
+
+    def test_fuzzy_finding_repairs_label_anchored_ocr_damage(self):
+        from mib.extract import extract_fuzzy_finding
+
+        for text, expected in (
+            ("Finding: APPROVFD", "APPROVED"),
+            ("Finding: NEEOS_REVIEW", "NEEDS_REVIEW"),
+            ("mending: DENIED", "DENIED"),
+        ):
+            with self.subTest(text=text):
+                value, confidence = extract_fuzzy_finding(text)
+                self.assertEqual(value, expected)
+                self.assertGreaterEqual(confidence, 0.84)
+
+    def test_fuzzy_finding_abstains_without_label_or_on_conflict(self):
+        from mib.extract import extract_fuzzy_finding
+
+        for text in (
+            "SAMPLE DENIAL\nDENIED watermark",
+            "Sponsor funding approved by treasury",
+            "Finding: UNAPPROVED",
+            "Finding: NOT APPROVED",
+            "Finding: DISAPPROVED",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(extract_fuzzy_finding(text), ("", 0.0))
+        self.assertEqual(
+            extract_fuzzy_finding(
+                "Finding: APPROVFD\nFinding: NEEOS_REVIEW"
+            ),
+            ("", 0.0),
+        )
+
+    def test_reason_finding_recovers_only_bounded_disposition_templates(self):
+        from mib.extract import extract_reason_finding
+
+        cases = {
+            "Reason: Clean or exception-qualified packet.": "APPROVED",
+            "Clean cr exception-quelified packet.": "APPROVED",
+            (
+                "Reason: Packet contains damaged or contradictory "
+                "visible evidence."
+            ): "NEEDS_REVIEW",
+            (
+                "contradictory visible evidence. contains damaged or "
+                "Reason: Packet"
+            ): "NEEDS_REVIEW",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                value, confidence = extract_reason_finding(text)
+                self.assertEqual(value, expected)
+                self.assertGreaterEqual(confidence, 0.7)
+
+    def test_reason_finding_abstains_on_policy_prose_and_weak_fragments(self):
+        from mib.extract import extract_reason_finding
+
+        for text in (
+            "Reason: Denial supported by damaged registry evidence.",
+            "Reason: packet contains evidence.",
+            "Reason: exception requested for a damaged packet.",
+            "No explicit disposition is present.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(extract_reason_finding(text), ("", 0.0))
 
     def test_build_case_propagates_note_and_waiver(self):
         from mib.cli import build_case

@@ -549,6 +549,500 @@ Fixed by making `mib.cli.build_case` the single source of truth for both paths,
 with regression tests in `tests/test_normalize.py`. **A CV/live gap is now
 treated as a bug signal, not fold variance.**
 
+## Trusted evidence cache and template-region OCR
+
+Two development force multipliers were measured together on all 1,000 public
+training packets.
+
+### Versioned trusted-evidence replay
+
+`mib/evidence_cache.py` serializes the post-quarantine, post-OCR `Packet`
+representation: trusted page text, word boxes, damage metadata, and quarantine
+reasons. `scripts/cache_evidence.py` builds the cache;
+`scripts/replay_evidence.py` runs the current extractor and policy against it;
+and `scripts/fit_runtime_posteriors.py --cache` fits against the identical
+evidence without reopening a PDF.
+
+The baseline cache contained 1,000 packets, zero packet errors, occupied about
+18 MB, and had SHA-256
+`70628ff78933af9e2e1c8ad2b370a1cf904d4e12aeae77af734914980f111b`.
+Its replay was byte-identical to the live baseline prediction file:
+
+```text
+live baseline   860051941eaec4bd29782efbcfc097cc1a86dbb082b9dab8cdfb8f6c3b8efc20
+cached replay   860051941eaec4bd29782efbcfc097cc1a86dbb082b9dab8cdfb8f6c3b8efc20
+```
+
+Extraction, policy, and posterior experiments now take roughly four seconds
+instead of reopening and OCRing 1,000 PDFs. The cache is never read by the
+production CLI or container and is not a second source of truth.
+
+### Field-scoped high-resolution crops
+
+The controlled OCR comparison found one important exception to the earlier
+fee/risk triage: whole-page OCR can see that a damaged page exists yet discard
+a small, decisive field during layout analysis. `mib/roi_ocr.py` therefore
+deskews at 450 dpi and independently reads four known template regions:
+biometric flags, adjudicator findings, damaged fee receipts, and damaged intake
+forms.
+
+An unrestricted crop was rejected even though it reached 122.73: the appended
+text allowed OCR variants of neighboring names, home worlds, visa classes,
+purposes, and fees to compete with correct native values. The promoted version
+filters every crop to its intended labelled field. Intake ROI is arrival-only
+because adding visa class produced one loss and no gains.
+
+Against the 122.314028 baseline, the selected candidate measured:
+
+| Metric | Baseline | Selected |
+|---|---:|---:|
+| Extraction | 41.703333 | 41.765556 |
+| Classification | 64.72 | 64.92 |
+| Calibration | 15.890695 | 15.985997 |
+| **Total** | **122.314028** | **122.671553** |
+| Catastrophic false approvals | 10 | 9 |
+
+Exact field changes relative to baseline were:
+
+```text
+arrival_date   6 fixes, 0 regressions
+risk_flags     1 fix,  0 regressions
+fee_status     7 fixes, 1 regression
+all six other extraction fields unchanged
+```
+
+Only three decisions changed: two true approvals moved to `APPROVED`, and
+MIB-000399 moved from a catastrophic false approval to `NEEDS_REVIEW` after the
+crop recovered the visible `rescinded_denial` flag. Five-fold posterior CV on
+the selected runtime evidence was 64.38 classification, 15.81 calibration, and
+14 false approvals; this remains a caution against treating the public fit as a
+private-set forecast.
+
+The final live run produced 1,000 complete records in 807.89 seconds
+(0.808 seconds/PDF) and was byte-identical to cached replay at SHA-256
+`9cade6e0e72c7359fb5c18d0380f955dd835e8ba25f72602d5ec874d24a4d72c`.
+The official validator reported zero missing records. This is a measured
+0.36-point improvement, not a route by itself to 140: the dominant remaining
+error is missing or unresolved adjudication evidence.
+
+### Counterfactual atlas: broad missingness gates lose
+
+The evidence cache made the next search systematic. `mib/error_atlas.py` and
+`scripts/build_error_atlas.py` join each cached packet to its prediction and
+public label, then describe it with document types, OCR/damage state, explicit
+damage markers, extraction missingness, quarantine state, and policy terminal.
+No case id is used as a feature. For every feature, a held-out fold receives
+only the action selected on the other four folds.
+
+The atlas tested 43 supported features on current approvals. **None improved
+classification out of fold.** The most tempting gate—clean packets with no
+biometric page—contains 100 current approvals:
+
+```text
+truth APPROVED / DENIED / NEEDS_REVIEW = 63 / 7 / 30
+change all to NEEDS_REVIEW              = -126 raw = -1.26 classification
+```
+
+That result explains why a generic “missing risk evidence means review” rule
+does not work. Of 201 non-`none` flags the pipeline still misses, 176 packets
+contain no biometric page. The label may describe a latent flag, but the packet
+does not supply recoverable visual evidence, and absence is too mixed to be a
+profitable gate.
+
+### Promoted: selected biometric OCR ensemble
+
+The atlas isolated the recoverable remainder: 25 missed flags on packets that
+do contain a damaged biometric page. `scripts/sweep_risk_roi.py` benchmarked
+eight fixed OCR readings on all 281 currently unresolved biometric pages—25
+truth-flagged pages and 256 true-`none` controls.
+
+The promoted selector evaluates four readings of the same 450-dpi crop:
+
+1. grayscale, PSM 11;
+2. CLAHE contrast, PSM 11;
+3. 2×2 erosion, PSM 11;
+4. grayscale, PSM 12.
+
+It chooses one highest-confidence reading and never unions alternatives. A
+0.74 confidence floor and a six-letter minimum for label-anchored value windows
+block short substring fragments such as `ics` from snapping to
+`illegible_biometrics`. All valid risk vocabulary entries are longer than this
+guard.
+
+Measured against the prior 122.671553 ROI candidate:
+
+```text
+risk_flags       6 exact fixes, 0 regressions, 1 useful partial set
+other fields     unchanged
+false positives  0 / 256 true-none controls
+```
+
+The partial case is MIB-000890: OCR recovered `biohazard_red` from truth
+`biohazard_red|illegible_biometrics`. It is not an exact extraction match, but
+it is genuine visible disqualifying evidence and correctly moves the decision
+from `NEEDS_REVIEW` to `DENIED`.
+
+| Metric | Prior ROI | Ensemble |
+|---|---:|---:|
+| Extraction | 41.765556 | **41.818889** |
+| Classification | 64.92 | **64.98** |
+| Calibration | 15.985997 | **16.005869** |
+| **Total** | **122.671553** | **122.804758** |
+| Catastrophic false approvals | 9 | 9 |
+
+Five-fold posterior CV also moved in the same direction: classification
+64.38→64.44 and calibration 15.81→15.83, with 14 false approvals in both
+views. The full live run produced 1,000 complete records in 888.08 seconds
+(0.888 seconds/PDF), 9.9% slower than the one-reading ROI build but still 6.8×
+inside the 6 s/PDF limit. Live and cached outputs were byte-identical:
+
+```text
+8303eb3ca532353d9c852513ee277faf1bf48895c0d786b808ebe8d2afa5d350
+```
+
+A bounded local `gemma4-12b-8k` critique correctly flagged the small positive
+sample, low recall, public-data threshold selection, and need for full runtime
+profiling. The live timing above closes the last item; the first three remain
+real generalization cautions. “Zero false positives” is a public-control
+measurement, not a private-set guarantee.
+
+### Promoted: field-recoverability pass
+
+The next cache-backed atlas asked a narrower question for each missed field:
+does the correct value still appear in trusted visible text, and if so, which
+deterministic resolver discarded it? Four bounded changes survived the
+counterfactual gate:
+
+1. Equal-support applicant-name clusters prefer a native-text candidate over an
+   OCR-only candidate. Repetition remains the first signal. This changed 12
+   names: 11 exact fixes and 1 regression.
+2. A page typed as an adjudicator note cannot supply `declared_purpose`.
+   This prevents reason prose such as “transit class cannot authorize declared
+   work” from outranking the labeled intake field: 14 exact fixes, 0
+   regressions, and 1 wrong-to-blank neutral change.
+3. Label-anchored risk windows must contain at least six letters before enum
+   normalization. This removed one invented extra flag and fixed MIB-000576's
+   decision from `DENIED` to the correct `NEEDS_REVIEW`; a second wrong flag
+   became blank.
+4. When ordinary arrival extraction is blank, an intake/registry page—or a
+   title-damaged `other` page with at least one recognized form field—may emit
+   its single calendar-valid visible `20xx-xx-xx` date. Multiple dates are
+   refused and no digits are repaired. The result is stored at confidence
+   `0.0`, so it can earn extraction credit but cannot satisfy the policy's
+   arrival-date requirement or change the evidence bucket.
+
+The arrival recovery changed 68 formerly blank outputs: 44 became exact and 24
+remained wrong. It regressed no previously correct date and, in its isolated
+A/B, changed zero adjudications or confidences. Tightening the title-damaged
+form signature to three recognized fields recovered only 35 exact dates;
+accepting completely unstructured `other` pages was rejected even though it
+recovered three more public examples, because a correspondence or receipt date
+is not defensibly an arrival date.
+
+Two other tempting rules were rejected:
+
+- preferring higher document authority for every distinct applicant-name
+  cluster changed 43 names but produced only 6 fixes and 34 regressions;
+- apparent fee-status recoveries were substring matches for `paid` inside
+  visible `unpaid`, not recoverable evidence.
+
+After refitting the runtime posteriors, five-fold CV measured 64.51
+classification, 15.86 calibration, 76.5% accuracy, and 14 false approvals.
+The official public result is:
+
+| Metric | Biometric ensemble | Recoverability pass |
+|---|---:|---:|
+| Extraction | 41.818889 | **42.125556** |
+| Classification | 64.98 | **65.05** |
+| Calibration | 16.005869 | **16.043785** |
+| **Total** | **122.804758** | **123.219340** |
+| Catastrophic false approvals | 9 | 9 |
+
+All 120 tests pass. The full live 1,000-PDF run completed in 886.78 seconds
+(0.887 seconds/PDF) and was byte-identical to cached replay:
+
+```text
+79153cbe34a5968451fe367cd0cce4e056081d43973d03969975b483eba25d0d
+```
+
+This pass is a measured 0.414582-point gain. It does not close the much larger
+gap to 140; most remaining misses have no unambiguous trusted value in the
+current visible text.
+
+### Rejected: richer structural adjudication model
+
+The posterior table compresses a packet to `policy terminal × evidence bucket`,
+so a richer structural classifier was tested as a possible classification
+multiplier. `scripts/sweep_structural_model.py` uses no case id, path, raw text,
+applicant name, or sponsor id. Its bounded features are document types,
+damaged-page state, field presence/confidence/agreement, damage markers, and
+small closed-vocabulary values.
+
+Fold 4 was locked before model selection. Logistic regression, random forests,
+and extra trees were compared only on folds 0–3. The discovery winner was
+regularized multinomial logistic regression (`C=0.25`, no prior shrink):
+
+```text
+discovery baseline  classification 65.06  calibration 15.82  combined 80.87
+discovery winner    classification 65.36  calibration 15.66  combined 81.01
+```
+
+On the untouched 203-case fold it failed the promotion gate:
+
+```text
+locked baseline     classification 63.10  calibration 15.45  combined 78.55
+locked winner       classification 63.10  calibration 14.70  combined 77.80
+false approvals     7 -> 2
+```
+
+The false-approval reduction is a useful safety observation, but the official
+score objective got worse and the result did not generalize. No structural
+model was integrated.
+
+### Promoted: packet-blank-only intake ROI
+
+The high-resolution intake crop already ran on damaged pages for arrival dates,
+so retaining additional field-scoped rows adds no OCR call. A broad first A/B
+kept every scored intake row and was rejected: four exact fixes came with three
+regressions, including a correct `DENIED` downgraded to `NEEDS_REVIEW`.
+
+The promoted rule freezes the entire packet's pre-ROI visible text. A
+high-resolution row may be retained only for `species_code`, `visa_class`,
+`declared_purpose`, or `arrival_date`, and only when that field is blank across
+the frozen packet. This makes page order irrelevant and prevents the second
+reading from competing with ordinary evidence on another page.
+
+Measured against the 123.219340 recoverability build:
+
+```text
+species_code       1 exact fix, 0 regressions
+visa_class         2 exact fixes, 0 regressions
+declared_purpose   1 exact fix, 0 regressions
+all other fields   unchanged
+decisions          unchanged
+extra OCR calls    0
+```
+
+After posterior refit, five-fold CV was 64.51 classification, 15.87
+calibration, and 14 false approvals. The official public result is:
+
+| Metric | Recoverability | Packet-blank ROI |
+|---|---:|---:|
+| Extraction | 42.125556 | **42.146667** |
+| Classification | 65.05 | 65.05 |
+| Calibration | 16.043785 | **16.066249** |
+| **Total** | **123.219340** | **123.262916** |
+| Catastrophic false approvals | 9 | 9 |
+
+All 122 tests pass. The full live 1,000-PDF run completed in 899.56 seconds
+(0.900 seconds/PDF) and was byte-identical to cached replay:
+
+```text
+20a47b72eb573f315b323df56b4c04e9cedbd9fc87d3fe61c87eeb0249ba17e5
+```
+
+Ollama delegation was used as an advisory critique. Both Tier-2 attempts
+(`gpt-oss-32k` and NVIDIA `nemotron-nano-32k`) failed with empty output after
+retry. A Tier-1 `llama3.1-32k` call succeeded but recommended allowing ROI to
+compete with nonblank fields—the broad rule already rejected above. Independent
+review therefore rejected the delegated suggestion; no local-model claim or
+edit was accepted without measurement.
+
+### Promoted: VLM-guided, deterministic fee-line ensemble
+
+A local `qwen3-vl:8b` audit was used only to triage whether the remaining fee
+misses were visually recoverable. It read 7 of 18 targeted damaged receipts
+exactly, abstained on 3, and returned the printed `unknown` on 8 whose public
+labels were paid or waived. It also read all 16 paid, unpaid, waived, and
+unknown controls exactly. Independent page inspection confirmed representative
+visible `waived` and `paid` targets. The VLM is not part of the runtime and none
+of its answers is stored in production rules.
+
+`scripts/sweep_fee_roi.py` then replaced that exploratory signal with a fixed,
+offline Tesseract experiment over all 27 raw-blank damaged fee receipts and 77
+controls. Fourteen readings of a narrow 450-dpi `Fee Status` line combine
+grayscale, autocontrast, CLAHE, erosion, Otsu, and adaptive threshold variants
+with PSM 7, 11, 12, or 13. `unknown` remains the sentinel and is never promoted.
+A non-unknown candidate needs at least two supporting whole-token fuzzy
+readings; tied conflicting statuses abstain.
+
+The first integrated design was rejected. By replacing or suppressing the
+legacy full-table fee ROI, it produced six fee fixes but three regressions and
+two harmful decision changes, including a correct `paid` becoming `unpaid`.
+The promoted design is strictly additive: ordinary extraction, the verified
+legacy fee ROI, and manual corrections all run first. Only a damaged receipt
+whose packet still has no fee may invoke the line ensemble.
+
+Measured against the 123.262916 packet-blank ROI build:
+
+```text
+fee_status         4 exact fixes, 0 regressions
+all other fields   unchanged
+decisions          unchanged
+```
+
+The four exact recoveries are MIB-000132 (`waived`), MIB-000321 (`waived`),
+MIB-000660 (`paid`), and MIB-000680 (`waived`). After posterior refit:
+
+| Metric | Packet-blank ROI | Fee ensemble |
+|---|---:|---:|
+| Extraction | 42.146667 | **42.164444** |
+| Classification | 65.05 | 65.05 |
+| Calibration | 16.066249 | 16.066192 |
+| **Total** | **123.262916** | **123.280637** |
+| Catastrophic false approvals | 9 | 9 |
+
+All 126 tests pass. Five-fold posterior CV remains 64.51 classification,
+15.87 calibration, 76.5% accuracy, and 14 false approvals. The full live
+1,000-PDF run completed in 899.54 seconds (0.900 seconds/PDF), validated with
+zero missing records, and was byte-identical to cached refit output:
+
+```text
+eb3ebb594398380524c2de93b1c4f73e7e6eb6cf8f69a57863103abf661ba82e
+```
+
+Ollama delegation remained advisory. Tier-2 local and NVIDIA agents failed
+empty after retry; the successful Tier-1 suggestion was independently tested
+and rejected because it reproduced the harmful broad competition design.
+Local Qwen vision supplied experiment triage only. The promoted runtime is
+deterministic, CPU-only, and contains no model or label-derived case lookup.
+
+### Promoted: adjudicator-finding recoverability
+
+The next audit measured the manual's rank-1 evidence directly. Of 311 pages
+typed as adjudicator notes, exact parsing recovered 277 page findings and 294
+packet findings; 34 typed note pages still lacked a finding. Many retained
+label-anchored OCR damage such as `APPROVFD`, `DENIE`, or
+`NEEOS_REVIEW`.
+
+A bounded fuzzy sweep compared one-to-three-token windows only on lines whose
+`Finding` label survived at a fuzzy score of at least 0.65. Decision text had
+to match exactly one of `APPROVED`, `DENIED`, or `NEEDS_REVIEW` at 0.84 or
+better; multiple distinct candidates abstain. The runtime helper is called only
+after exact parsing fails and only on a page already typed as an adjudicator
+note. It is never applied to ordinary prose.
+
+Across all 34 targets and 277 existing note controls:
+
+```text
+missing-note targets   14 exact recoveries, 0 wrong, 20 abstentions
+existing-note controls 277 agreements, 0 conflicts, 0 abstentions
+decisions              5 exact fixes, 0 regressions
+```
+
+After posterior refit:
+
+| Metric | Fee ensemble | Finding recovery |
+|---|---:|---:|
+| Extraction | 42.164444 | 42.164444 |
+| Classification | 65.05 | **65.37** |
+| Calibration | 16.066192 | **16.190262** |
+| **Total** | **123.280637** | **123.724707** |
+| Catastrophic false approvals | 9 | 9 |
+
+Five-fold posterior CV improved from 64.51 to 64.83 classification and from
+15.87 to 16.03 calibration; accuracy rose from 76.5% to 77.0%, with 14 false
+approvals in both views. All 129 tests pass. The full live 1,000-PDF run
+completed in 896.71 seconds (0.897 seconds/PDF), validated with zero missing
+records, and was byte-identical to cached refit output:
+
+```text
+27b2352eca5788d1353de476294e09d0c9bb2217d8351dd04912afc97145dde4
+```
+
+A local `llama3.1-32k` critique suggested rotation and template-aligned OCR, but
+also contradicted the text-rich target and proposed evidence as weak as five
+alphanumeric characters. Independent review rejected those weak gates. The
+measured text-only recovery above required no new OCR call.
+
+The remaining 20 note abstentions were considered for one final vision/OCR
+experiment under a one-point minimum oracle ceiling. A perfect decision oracle
+could add only 0.57 classification points. Even adding the impossible maximum
+0.40 calibration gain for all 20 cases caps the total at 0.97, so the
+experiment was stopped before spending more usage.
+
+### Promoted: consensus adjudicator OCR, orientation, and reason templates
+
+The 20 remaining note abstentions were revisited with a development-only local
+`qwen3-vl:8b` audit. It read all 12 controls correctly, read 15/20 targets
+correctly, and abstained on the other five. The VLM remains advisory only: no
+model, answer, case-id lookup, or model-derived label ships at runtime.
+
+A fixed Tesseract sweep replaced that exploratory signal. The promoted runtime
+is additive and runs only on a page already typed as an adjudicator note after
+ordinary exact and fuzzy Finding extraction abstain:
+
+- four 450-dpi grayscale/autocontrast PSM readings require two agreeing votes;
+- a local one-character terminal repair is allowed only behind a literal
+  `Finding` label and the same consensus gate;
+- if the fixed crop abstains, 90°/270° whole-page readings require two agreeing
+  layout modes, recovering quarter-turned scans;
+- visible-injection redaction runs on every candidate before voting, any
+  detected marker fails the ensemble closed, conflicting exact findings
+  abstain, and each ROI Tesseract call has an eight-second timeout;
+- an unlabeled decision is considered only as a one- or two-token isolated
+  stamp line, never arbitrary reason prose or sample/watermark text.
+
+The deterministic ensemble recovered eight exact findings with zero wrong
+findings. Three changed the final adjudication correctly and none regressed:
+
+```text
+MIB-000325  APPROVED -> NEEDS_REVIEW
+MIB-000799  NEEDS_REVIEW -> DENIED
+MIB-000801  NEEDS_REVIEW -> DENIED
+```
+
+The final bounded fallback uses two class-pure visible reason templates only
+after both exact and fuzzy Finding parsing abstain. `clean or
+exception-qualified packet` requires a 0.90 match; `packet contains damaged or
+contradictory visible evidence` requires 0.70. Required anchor words and a
+15-point margin prevent weak fragments from firing. Free-form denial reasons
+are excluded. This fixed three more adjudications with zero regressions:
+
+```text
+MIB-000333  NEEDS_REVIEW -> APPROVED
+MIB-000685  NEEDS_REVIEW -> APPROVED
+MIB-000931  DENIED -> NEEDS_REVIEW
+```
+
+Official public result after posterior refit:
+
+| Metric | Fuzzy finding | Final local candidate |
+|---|---:|---:|
+| Extraction | 42.164444 | 42.164444 |
+| Classification | 65.37 | **65.75** |
+| Calibration | 16.190262 | **16.286598** |
+| **Total** | **123.724707** | **124.201042** |
+| Catastrophic false approvals | 9 | 9 |
+
+The full live 1,000-PDF run produced 1,000 valid rows with zero missing and was
+byte-identical to cached replay:
+
+```text
+0944148f45bd754bddd151ae424e90dd57859c0413b9fadc5ab339788984d4ec
+```
+
+All 146 unit/adversarial tests pass; `compileall`, `git diff --check`, and the
+official completeness validator pass.
+
+Rejected multipliers:
+
+- a focused title/finding crop added no supported findings;
+- the learned structural models all lost to the posterior baseline on
+  discovery, and the selected logistic candidate also lost 78.55 to 77.89
+  combined on the locked fold;
+- broad unlabeled decision-token scanning failed the rank-1 trust boundary;
+- source-absent fee/risk inference and image-hash classification have no
+  defensible runtime evidence.
+
+The independent ceiling audit also corrected the earlier 138.5 estimate.
+Current-policy perfect-ground-truth-field cross-validation is about 75.50
+classification + 18.114 calibration. Impossible perfect 50/50 extraction would
+therefore total about 143.61, but a trusted-visible extraction cap near 43
+implies about **136.61**, not 138. The prior wall table's displayed components
+summed to 131.5 while its prose silently assumed perfect extraction. The
+practical residual target from the measured candidate is roughly 124.2–124.4.
+
 ## Open questions
 
 1. Does the packet receipt date appear in the visible text? Needed for the exact

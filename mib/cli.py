@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import sys
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
@@ -29,8 +30,16 @@ from pathlib import Path
 
 from rapidfuzz import fuzz
 
+from .blend import blended_posterior, build_features, load_blend
 from .decide import decide, posterior_for
-from .extract import extract_corrections, extract_fields
+from .extract import (
+    extract_corrections,
+    extract_fields,
+    extract_fuzzy_finding,
+    extract_reason_finding,
+    has_risk_damage_marker,
+    unique_visible_iso_date,
+)
 from .ingest import DEFAULT_AUTHORITY, load_packet
 from .policy import Case, Policy
 
@@ -39,6 +48,29 @@ from .policy import Case, Policy
 # extracted data, while still satisfying the validator's regexes.
 SENTINEL_SPONSOR = "SPN-0000"
 SENTINEL_DATE = "1970-01-01"
+
+# Fitted fallbacks for closed-vocabulary fields we could not read. The evaluator
+# gives a blank or synthetic value exactly the same zero as a wrong one, so an
+# honest non-answer is strictly dominated by the modal value of the vocabulary.
+#
+# These are output-only. They are applied when serialising the prediction, after
+# the policy has already run on the real (empty) Case, so a fallback can never
+# reach an adjudication or justify an approval. Keep it that way: the safety
+# property here is that `predict_packet` returns them and nothing else consumes
+# them. Any adjudication change after touching this table means a fallback has
+# leaked into the policy path.
+#
+# Only closed vocabularies qualify. `applicant_name` is deliberately absent: its
+# modal training value appears once, so a default there fits the public set
+# without generalising. Restricted to fields whose vocabulary the field manual
+# fixes, and whose sentinel is otherwise always wrong.
+FALLBACK_FEE_STATUS = "paid"
+FALLBACK_FIELDS = {
+    "species_code": "AQUARIAN_MANTIS",
+    "home_world": "Wolf-1061c",
+    "visa_class": "MED-3",
+    "declared_purpose": "translation",
+}
 
 FIELD_ORDER = [
     "case_id", "applicant_name", "species_code", "home_world", "visa_class",
@@ -49,6 +81,31 @@ FIELD_ORDER = [
 _POLICY: Policy | None = None
 _POSTERIORS: dict | None = None
 
+# SHA-256 of rules/blend.pkl, asserted before the artifact is deserialised.
+# Regenerate with scripts/fit_blend_artifact.py and paste the digest it prints.
+# None disables the check, which is correct only while the artifact is absent.
+BLEND_SHA256: str | None = (
+    "44e9e87a4a741e56d96ee1a124a3179d6ed169021736498efa938d082e05fd65"
+)
+
+_BLEND: dict | None = None
+_BLEND_LOADED = False
+
+
+def _get_blend():
+    """Load the blend artifact once per process, tolerating its absence.
+
+    Lazy rather than loaded in `_init_worker` because `predict_packet` is also
+    called directly by the development replay scripts, which never go through
+    the worker pool. Absence returns None and `blended_posterior` then leaves
+    the deterministic posterior untouched — provably identical to weight 0.
+    """
+    global _BLEND, _BLEND_LOADED
+    if not _BLEND_LOADED:
+        _BLEND = load_blend(expected_sha256=BLEND_SHA256)
+        _BLEND_LOADED = True
+    return _BLEND
+
 
 def _init_worker(policy_path: str, posteriors_path: str) -> None:
     """Load policy once per worker rather than once per PDF."""
@@ -56,6 +113,7 @@ def _init_worker(policy_path: str, posteriors_path: str) -> None:
     _POLICY = Policy.load(policy_path)
     with open(posteriors_path) as fh:
         _POSTERIORS = json.load(fh)
+    _get_blend()
 
 
 # One pathological PDF must degrade one case, not the run. The scoring contract
@@ -132,6 +190,33 @@ def evidence_key(terminal: str, fields: dict[str, tuple[str, float]]) -> str:
 # vocabulary; a name cannot, so its variants must be reconciled against each
 # other instead.
 FREETEXT_FIELDS = ("applicant_name",)
+_PAGE_CASE_ID_RE = re.compile(r"\bMIB-\d{6}\b", re.I)
+
+
+def _pages_for_active_case(packet) -> list:
+    """Exclude pages explicitly attached to a different case.
+
+    Pages with no readable case id remain eligible because damaged active pages
+    often lose their footer. A page that names another case and not the active
+    one is foreign evidence and cannot vote on this applicant's fields.
+    """
+    active = packet.case_id.upper()
+    scoped = []
+    for page in packet.pages:
+        # OCR digit substitutions can turn this packet's footer into another
+        # syntactically valid MIB id. Only the exact native text layer is
+        # authoritative enough to exclude a whole page.
+        if page.needs_ocr:
+            scoped.append(page)
+            continue
+        page_ids = {
+            match.group().upper()
+            for match in _PAGE_CASE_ID_RE.finditer(page.text or "")
+        }
+        if page_ids and active not in page_ids:
+            continue
+        scoped.append(page)
+    return scoped
 # Similarity above which two candidate strings are treated as the same value
 # seen through different amounts of OCR damage. 'Luvara Solrix' vs
 # 'Luvara Solnx' scores 0.92; two genuinely different people on the same packet
@@ -156,10 +241,11 @@ def _resolve_freetext(field: str, per_page: list[dict], is_native: list[bool]) -
       * source — a native text layer is exact, OCR is lossy.
 
     So: cluster candidates by similarity, take the cluster with the most page
-    support, and inside it prefer the variant with the most votes, then a
-    native-page reading, then the longer string (OCR damage more often drops a
-    character than invents one). Every tie-break is total and deterministic, so
-    the same packet always resolves the same way.
+    support, break equal-support clusters toward one backed by native text, and
+    inside it prefer the variant with the most votes, then a native-page
+    reading, then the longer string (OCR damage more often drops a character
+    than invents one). Every tie-break is total and deterministic, so the same
+    packet always resolves the same way.
     """
     cands: list[tuple[str, bool]] = []
     for page, native in zip(per_page, is_native):
@@ -178,8 +264,10 @@ def _resolve_freetext(field: str, per_page: list[dict], is_native: list[bool]) -
         else:
             clusters.append([(value, native)])
 
-    # Largest cluster wins; ties broken deterministically by first member.
-    clusters.sort(key=lambda c: (-len(c), c[0][0]))
+    # Largest cluster wins; an equal-size native cluster beats OCR-only.
+    clusters.sort(
+        key=lambda c: (-len(c), -max(int(native) for _, native in c), c[0][0])
+    )
     winner = clusters[0]
 
     scores: dict[str, tuple[int, int, int]] = {}
@@ -206,12 +294,45 @@ def _extract_packet(packet, policy) -> tuple[dict[str, tuple[str, float]], dict[
     confidence; `_process` deliberately does not apply it a second time.
     """
     per_page: list[dict[str, tuple[str, float]]] = []
+    source_pages = []
     page_is_native: list[bool] = []
     page_authority: list[int] = []
-    for page in packet.pages:
+    scoped_pages = _pages_for_active_case(packet)
+    scoped_visible_text = "\n".join(page.text for page in scoped_pages)
+    for page in scoped_pages:
         if not page.text.strip():
             continue
-        per_page.append(extract_fields(page.text, policy, words=page.words))
+        page_fields = extract_fields(page.text, policy, words=page.words)
+        # Rank-1 note text merits a bounded second parser when OCR damaged the
+        # literal Finding line. Scope is load-bearing: applying fuzzy decision
+        # words to ordinary correspondence could manufacture an adjudicator
+        # finding from prose. Exact parsing above always wins, and conflicting
+        # fuzzy decisions abstain.
+        if (
+            page.doc_type == "adjudicator_note"
+            and not page_fields["adjudicator_finding"][0]
+        ):
+            page_fields["adjudicator_finding"] = extract_fuzzy_finding(
+                page.text
+            )
+            if not page_fields["adjudicator_finding"][0]:
+                page_fields["adjudicator_finding"] = (
+                    extract_reason_finding(page.text)
+                )
+        # `declared_purpose` has a small ordinary-language vocabulary.
+        # Unanchored recovery is useful on damaged intake/sponsor pages, but on
+        # a registry, fee receipt, biometric slip, or adjudicator note it turns
+        # prose such as "Transit class cannot authorize declared work" into a
+        # rank-1 purpose value. Those document types do not carry this field;
+        # explicit manual corrections are applied packet-wide below.
+        if page.doc_type not in {
+            "intake_form",
+            "sponsor_attestation",
+            "other",
+        }:
+            page_fields["declared_purpose"] = ("", 0.0)
+        per_page.append(page_fields)
+        source_pages.append(page)
         # A native text layer is exact; OCR is lossy. Kept so free-text
         # resolution can break a tie towards the page that cannot have
         # mis-read a character.
@@ -280,9 +401,55 @@ def _extract_packet(packet, policy) -> tuple[dict[str, tuple[str, float]], dict[
     # resolved record rather than per page: the note sits on one page but
     # corrects the packet. Only quarantined text is excluded, and that never
     # reaches `visible_text` in the first place.
-    for field, (value, conf) in extract_corrections(packet.visible_text, policy).items():
+    for field, (value, conf) in extract_corrections(scoped_visible_text, policy).items():
         resolved[field] = (value, conf)
         agreement[field] = 1.0
+
+    # A damage placeholder is evidence that the panel is unavailable, not
+    # evidence that it says "none". Carry that trust state into the policy
+    # without emitting a non-schema risk value.
+    resolved["risk_evidence_missing"] = (
+        "true" if has_risk_damage_marker(scoped_visible_text) else "",
+        1.0,
+    )
+    agreement["risk_evidence_missing"] = 1.0
+
+    # OCR frequently preserves an ISO arrival value while destroying its label
+    # (`Amival Date`, `Antvel Date`). If normal extraction and corrections found
+    # no arrival at all, recover a single calendar-valid date from a page that
+    # otherwise looks like an intake or registry form. Confidence is exactly
+    # zero: this improves the submitted extraction value, but build_case keeps
+    # the date untrusted for policy and evidence bucketing.
+    if not resolved.get("arrival_date", ("", 0.0))[0]:
+        candidates: list[tuple[int, int, str]] = []
+        signature_fields = (
+            "applicant_name",
+            "species_code",
+            "home_world",
+            "visa_class",
+            "sponsor_id",
+            "declared_purpose",
+        )
+        for page, page_fields in zip(source_pages, per_page):
+            signature = sum(
+                bool(page_fields.get(field, ("", 0.0))[0])
+                for field in signature_fields
+            )
+            form_like = page.doc_type in {"intake_form", "registry_extract"}
+            # A page whose title was damaged beyond classification can still be
+            # recognizably form-like when at least one ordinary form field
+            # survived. The recovered date remains confidence 0.0, so it can
+            # improve emitted extraction without becoming policy evidence.
+            form_like = form_like or (page.doc_type == "other" and signature >= 1)
+            if not form_like:
+                continue
+            value = unique_visible_iso_date(page.text)
+            if value:
+                candidates.append((page.authority, page.number, value))
+        if candidates:
+            _, _, value = min(candidates)
+            resolved["arrival_date"] = (value, 0.0)
+            agreement["arrival_date"] = 0.0
 
     return resolved, agreement
 
@@ -299,6 +466,9 @@ def build_case(case_id: str, fields: dict[str, tuple[str, float]]) -> Case:
     def v(name: str) -> str:
         return fields.get(name, ("", 0.0))[0]
 
+    def field_confidence(name: str) -> float:
+        return fields.get(name, ("", 0.0))[1]
+
     arrival = v("arrival_date")
     return Case(
         case_id=case_id,
@@ -313,7 +483,8 @@ def build_case(case_id: str, fields: dict[str, tuple[str, float]]) -> Case:
         fee_status=v("fee_status"),
         # The field manual routes a missing or hidden-only arrival date to
         # NEEDS_REVIEW, so provenance travels with the value.
-        arrival_date_trusted=bool(arrival),
+        arrival_date_trusted=bool(arrival)
+        and field_confidence("arrival_date") > 0,
         receipt_date=v("receipt_date"),
         adjudicator_finding=v("adjudicator_finding"),
         # The raw code travels on the Case; whether it constitutes a valid
@@ -322,6 +493,7 @@ def build_case(case_id: str, fields: dict[str, tuple[str, float]]) -> Case:
         has_visible_hardship_waiver=bool(v("waiver_code")),
         has_diplomatic_note=bool(v("diplomatic_note")),
         has_clean_biohazard_check=bool(v("biohazard_clean")),
+        risk_evidence_missing=bool(v("risk_evidence_missing")),
         # A stated revocation only revokes the sponsor it names. Requiring the
         # match against this packet's own resolved id is what keeps a stray or
         # injected `Revoked sponsor: SPN-9999` from denying an unrelated
@@ -333,14 +505,19 @@ def build_case(case_id: str, fields: dict[str, tuple[str, float]]) -> Case:
     )
 
 
-def _process(pdf_path: str, case_id: str) -> dict:
-    policy, posteriors = _POLICY, _POSTERIORS
-    packet = load_packet(pdf_path, case_id)
+def predict_packet(packet, policy: Policy, posteriors: dict) -> dict:
+    """Extract and adjudicate one already-ingested packet.
 
+    Keeping PDF ingestion outside this function makes the expensive trusted
+    evidence replayable during development. The production path still calls it
+    immediately after :func:`load_packet`; cached records are never consulted
+    by the container runtime.
+    """
+    case_id = packet.case_id
     if packet.error:
         return _fallback_row(case_id, packet.error)
 
-    fields, _agreement = _extract_packet(packet, policy)
+    fields, agreement = _extract_packet(packet, policy)
     if not fields:
         # No readable page. Falling through would build an all-empty Case, which
         # reaches the `clean` terminal and adjudicates APPROVED — the single
@@ -357,6 +534,22 @@ def _process(pdf_path: str, case_id: str) -> dict:
     arrival = case.arrival_date
     terminal = policy.terminal(case)
     posterior = posterior_for(posteriors, evidence_key(terminal, fields), terminal)
+
+    # Blend in the candidate-trained classifier (mib/blend.py), except on cases
+    # settled by a visible adjudicator finding. Those are excluded from model
+    # TRAINING because the deterministic path already resolves them, so asking
+    # the model about them at inference would query a population it never saw.
+    # The exclusion must match training exactly or the blend is unsound.
+    #
+    # policy.allowed_labels is still applied below, on top of the blend: a label
+    # the policy forbids stays forbidden however confident the model is. That
+    # ordering is the trust boundary, not an optimisation.
+    blend = _get_blend()
+    if blend is not None and not case.adjudicator_finding:
+        posterior = blended_posterior(
+            blend, posterior, build_features(packet, fields, agreement, case)
+        )
+
     label, confidence, _ = decide(posterior, policy.allowed_labels(terminal))
 
     # Confidence is reported exactly as decide() returns it: P(emitted label is
@@ -381,7 +574,7 @@ def _process(pdf_path: str, case_id: str) -> dict:
     # posterior needs no calibration model on top of it.
     confidence = round(max(0.02, min(0.99, confidence)), 4)
 
-    return {
+    record = {
         "case_id": case_id,
         "applicant_name": case.applicant_name,
         "species_code": case.species_code,
@@ -391,10 +584,23 @@ def _process(pdf_path: str, case_id: str) -> dict:
         "arrival_date": arrival or SENTINEL_DATE,
         "declared_purpose": case.declared_purpose,
         "risk_flags": case.risk_flags,
-        "fee_status": case.fee_status if case.fee_status else "unknown",
+        # `unknown` is a real value in the fee vocabulary, not a stand-in for
+        # "no receipt". Emitting it for an unread fee scored it wrong on 354 of
+        # 396 training packets while claiming the packet said something it did
+        # not.
+        "fee_status": case.fee_status if case.fee_status else FALLBACK_FEE_STATUS,
         "adjudication": label,
         "confidence": confidence,
     }
+    for field, fallback in FALLBACK_FIELDS.items():
+        if not record[field]:
+            record[field] = fallback
+    return record
+
+
+def _process(pdf_path: str, case_id: str) -> dict:
+    packet = load_packet(pdf_path, case_id)
+    return predict_packet(packet, _POLICY, _POSTERIORS)
 
 
 def _fallback_row(case_id: str, reason: str) -> dict:

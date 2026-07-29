@@ -21,6 +21,8 @@ memorised, and unseen terminals fall back to the global prior.
 Usage:
   python3 scripts/fit_runtime_posteriors.py --pdf-dir ../mib-doc-challenge/data/train \
       --labels ../mib-doc-challenge/data/train_labels.csv
+  python3 scripts/fit_runtime_posteriors.py --cache out/train-evidence.jsonl \
+      --labels ../mib-doc-challenge/data/train_labels.csv
 """
 
 from __future__ import annotations
@@ -37,8 +39,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from mib.cli import _extract_packet, build_case, evidence_key
 from mib.decide import CLASSES, POINTS, decide, fit_posteriors, posterior_for
+from mib.evidence_cache import packet_from_record
 from mib.ingest import load_packet
-from mib.policy import Case, Policy
+from mib.policy import Policy
 
 _POLICY: Policy | None = None
 
@@ -48,23 +51,29 @@ def _init() -> None:
     _POLICY = Policy.load()
 
 
-def terminal_for(pdf_path: str) -> tuple[str, str, str]:
-    """(case_id, evidence-conditioned key, bare terminal) as the pipeline computes them."""
-    case_id = Path(pdf_path).stem
+def terminal_for_packet(packet, policy: Policy) -> tuple[str, str, str]:
+    """(case_id, evidence-conditioned key, bare terminal) for one packet."""
+    case_id = packet.case_id
     try:
-        packet = load_packet(pdf_path, case_id)
         if packet.error:
             return case_id, "unreadable", "unreadable"
-        fields, _ = _extract_packet(packet, _POLICY)
+        fields, _ = _extract_packet(packet, policy)
         if not fields:
             return case_id, "unreadable", "unreadable"
 
         # Same Case construction as the runtime, by construction — see build_case.
-        terminal = _POLICY.terminal(build_case(case_id, fields))
+        terminal = policy.terminal(build_case(case_id, fields))
         return case_id, evidence_key(terminal, fields), terminal
     except Exception as exc:
         print(f"warn: {case_id}: {type(exc).__name__}: {exc}", file=sys.stderr)
         return case_id, "unreadable", "unreadable"
+
+
+def terminal_for(pdf_path: str) -> tuple[str, str, str]:
+    """Worker entrypoint for an uncached PDF."""
+    case_id = Path(pdf_path).stem
+    packet = load_packet(pdf_path, case_id)
+    return terminal_for_packet(packet, _POLICY)
 
 
 def folds(n: int, k: int) -> list[list[int]]:
@@ -73,7 +82,12 @@ def folds(n: int, k: int) -> list[list[int]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pdf-dir", required=True)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--pdf-dir")
+    source.add_argument(
+        "--cache",
+        help="versioned JSONL from scripts/cache_evidence.py",
+    )
     ap.add_argument("--labels", required=True)
     ap.add_argument("--out", default="rules/posteriors.json")
     ap.add_argument("--k", type=int, default=5)
@@ -85,11 +99,23 @@ def main() -> int:
 
     truth = {r["case_id"]: r["adjudication"]
              for r in csv.DictReader(open(args.labels, newline=""))}
-    pdfs = sorted(Path(args.pdf_dir).glob("*.pdf"))
-    print(f"extracting terminals for {len(pdfs)} packets...", file=sys.stderr)
-
-    with ProcessPoolExecutor(max_workers=4, initializer=_init) as pool:
-        results = list(pool.map(terminal_for, [str(p) for p in pdfs], chunksize=16))
+    if args.cache:
+        print(f"replaying cached terminals from {args.cache}...", file=sys.stderr)
+        results = []
+        with open(args.cache) as handle:
+            for line_number, line in enumerate(handle, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    packet = packet_from_record(json.loads(line))
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    raise SystemExit(f"{args.cache}:{line_number}: {exc}") from exc
+                results.append(terminal_for_packet(packet, policy))
+    else:
+        pdfs = sorted(Path(args.pdf_dir).glob("*.pdf"))
+        print(f"extracting terminals for {len(pdfs)} packets...", file=sys.stderr)
+        with ProcessPoolExecutor(max_workers=4, initializer=_init) as pool:
+            results = list(pool.map(terminal_for, [str(p) for p in pdfs], chunksize=16))
 
     # (evidence-conditioned key, bare terminal, truth) per case
     triples = [(k, term, truth[c]) for c, k, term in results if c in truth]

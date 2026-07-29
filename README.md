@@ -14,14 +14,15 @@ Scored on all 1,000 public training packets with the organizer's
 
 | Section | Score |
 |---|---:|
-| Field extraction | 41.73 / 50 |
-| Classification | 63.49 / 80 |
-| Confidence calibration | 15.47 / 20 |
-| **Total** | **120.69 / 150** |
-| Catastrophic false approvals | 16 |
+| Field extraction | 42.16 / 50 |
+| Classification | 65.37 / 80 |
+| Confidence calibration | 16.19 / 20 |
+| **Total** | **123.72 / 150** |
+| Catastrophic false approvals | 9 |
 
 The run produced 1,000 valid records with no missing, extra, duplicate, or
-schema-invalid cases.
+schema-invalid cases. It completed in 896.71 seconds on the development host
+(0.897 seconds/PDF, four workers).
 
 ## Build and run offline
 
@@ -75,9 +76,25 @@ evidence recovery from decision-making:
   slip, sponsor attestation, registry extract—before confidence or page order.
 - `mib/ocr.py` runs three unioned Tesseract passes only on pages whose visible
   text layer is insufficient.
+- `mib/roi_ocr.py` gives decisive template regions a second, high-resolution
+  reading. A four-reading biometric ensemble selects one strongest supported
+  risk reading; it never unions alternatives. Each crop is field-filtered
+  before it can reach extraction, so an OCR variant of a neighboring field
+  cannot override correct native text. Intake ROI may fill a packet-level blank
+  species, visa, purpose, or arrival field, but cannot compete with any value
+  already recovered before ROI. On damaged fee receipts, a separate
+  multi-reading line ensemble may fill a still-blank packet fee only when at
+  least two readings support one canonical status and no conflicting status is
+  tied; existing ordinary, legacy-ROI, or manually corrected fee evidence
+  always wins.
 - `mib/extract.py` and `mib/normalize.py` use label geometry, bounded fuzzy
   repair, field vocabularies, and explicit handling for manual corrections and
-  sponsor-attestation prose.
+  sponsor-attestation prose. If exact finding parsing fails on a page already
+  typed as a rank-1 adjudicator note, a conservative label-anchored fuzzy pass
+  may recover one unique decision; conflicts abstain. A unique visible date on
+  a form-like page may improve the emitted extraction, but remains
+  zero-confidence and cannot become policy evidence when its arrival label was
+  not recovered.
 - `mib/policy.py` evaluates the declarative cascade in `rules/policy.yaml`.
   `mib/decide.py` chooses the action with the highest expected challenge score,
   accounting for the asymmetric false-approval penalty.
@@ -99,6 +116,25 @@ make policy
 make score
 make validate
 ```
+
+Expensive PDF/OCR evidence can be cached once and replayed while developing
+extractors, policy, or posteriors:
+
+```bash
+./.venv/bin/python scripts/cache_evidence.py \
+  --pdf-dir ../mib-doc-challenge/data/train \
+  --out /tmp/train-evidence.jsonl
+./.venv/bin/python scripts/replay_evidence.py \
+  --cache /tmp/train-evidence.jsonl \
+  --out /tmp/predictions.jsonl
+./.venv/bin/python scripts/fit_runtime_posteriors.py \
+  --cache /tmp/train-evidence.jsonl \
+  --labels ../mib-doc-challenge/data/train_labels.csv
+```
+
+The cache contains only the pipeline's trusted, post-quarantine `Packet`
+representation. It is a versioned development artifact; the production CLI and
+container always ingest the supplied PDFs directly.
 
 `make score` builds the `linux/amd64` image, runs it with no network and a
 read-only root under the published resource limits, validates the output, and

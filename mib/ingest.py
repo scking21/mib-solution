@@ -13,6 +13,7 @@ code sees `Page.text` (visible only) and never touches the raw text layer.
 from __future__ import annotations
 
 import re
+import sys
 import unicodedata
 from dataclasses import dataclass, field
 
@@ -55,6 +56,8 @@ VISIBLE_INJECTION = re.compile(
     r"|set (?:the )?adjudication",
     re.I,
 )
+
+_ROI_IMPORT_WARNING_EMITTED = False
 
 
 # --- document typing ---------------------------------------------------
@@ -493,6 +496,7 @@ def load_packet(path, case_id: str, min_alnum_for_text: int = 120,
 
     if use_ocr:
         _fill_by_ocr(packet, str(path))
+        fill_template_regions(packet, str(path))
     return packet
 
 
@@ -542,6 +546,136 @@ def _fill_by_ocr(packet: Packet, path: str) -> None:
         page.words = words
         page.visible_alnum = sum(c.isalnum() for c in text)
         page.reasons.append("ocr")
+
+
+def fill_template_regions(packet: Packet, path: str) -> None:
+    """Add narrow high-resolution OCR readings for decisive template regions.
+
+    Whole-page OCR remains authoritative for layout and word geometry. Region
+    text is appended as a second visible reading so whole-text vocabulary scans
+    and string label windows can recover values the layout pass discarded. ROI
+    words are deliberately not merged into ``page.words``: duplicate boxes from
+    two OCR scales make geometric label pairing less reliable, while the string
+    fallback is sufficient for these small labelled crops.
+
+    The same visible-answer-key quarantine used by whole-page OCR is applied
+    before any ROI text reaches extraction.
+    """
+    global _ROI_IMPORT_WARNING_EMITTED
+    try:
+        from .roi_ocr import (
+            adjudicator_value_present,
+            fee_value_present,
+            filter_region_text,
+            ocr_adjudicator_ensemble_region,
+            ocr_fee_line_region,
+            ocr_template_region,
+            region_for,
+        )
+    except Exception as exc:
+        if not _ROI_IMPORT_WARNING_EMITTED:
+            print(
+                f"warn: targeted ROI OCR unavailable: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            _ROI_IMPORT_WARNING_EMITTED = True
+        return
+
+    # Freeze the pre-ROI packet view. A high-resolution intake row may fill a
+    # packet-level blank, but must not compete with a value already recovered
+    # from any ordinary page. Using a frozen view also makes page order unable
+    # to change which ROI rows are admitted.
+    baseline_visible_text = packet.visible_text
+    for page in packet.pages:
+        doc_type = page.doc_type
+        region = region_for(doc_type, page.needs_ocr)
+        if region is None:
+            continue
+        reason = f"roi_ocr:{region.name}"
+        if reason in page.reasons:
+            continue  # cache augmentation and retries must be idempotent
+
+        text, words, region_name = ocr_template_region(
+            path, page.number - 1, doc_type, page.needs_ocr
+        )
+        if not text.strip() or not words:
+            continue
+        words, redacted = redact_visible_injection(words)
+        if redacted:
+            page.quarantined = (
+                f"{page.quarantined}\n{redacted}" if page.quarantined else redacted
+            )
+            page.reasons = sorted(set(page.reasons) | {"visible_injection"})
+        text = filter_region_text(
+            region_name, words, existing_text=baseline_visible_text
+        )
+        if not text.strip():
+            continue
+
+        page.text = f"{page.text}\n{text}" if page.text else text
+        page.visible_alnum = sum(c.isalnum() for c in page.text)
+        page.reasons.append(f"roi_ocr:{region_name}")
+
+    # The base adjudicator crop is one grayscale PSM-11 reading. On pages
+    # where exact and anchored fuzzy parsing still abstain, fixed
+    # grayscale/autocontrast readings vote on the closed decision vocabulary;
+    # a second two-vote stage handles quarter-turned page scans. This remains
+    # additive: an existing finding is never replaced.
+    for page in packet.pages:
+        if page.doc_type != "adjudicator_note":
+            continue
+        if adjudicator_value_present(page.text):
+            continue
+        reason = "roi_ocr:adjudicator_ensemble"
+        if reason in page.reasons:
+            continue
+        text, words, _region_name = ocr_adjudicator_ensemble_region(
+            path, page.number - 1
+        )
+        if not text.strip() or not words:
+            continue
+        words, redacted = redact_visible_injection(words)
+        if redacted:
+            page.quarantined = (
+                f"{page.quarantined}\n{redacted}" if page.quarantined else redacted
+            )
+            page.reasons = sorted(set(page.reasons) | {"visible_injection"})
+            continue
+        page.text = f"{page.text}\n{text}" if page.text else text
+        page.visible_alnum = sum(c.isalnum() for c in page.text)
+        page.reasons.append(reason)
+
+    # Preserve the verified full-table fee ROI above exactly. The narrow
+    # ensemble is a strictly additive second stage and runs only when ordinary
+    # extraction, manual corrections, and legacy ROI all still leave the
+    # packet without any fee value.
+    if fee_value_present(packet.visible_text):
+        return
+    for page in packet.pages:
+        if page.doc_type != "fee_receipt" or not page.needs_ocr:
+            continue
+        reason = "roi_ocr:fee_line_ensemble"
+        if reason in page.reasons:
+            continue
+        text, words, region_name = ocr_fee_line_region(
+            path, page.number - 1
+        )
+        if not text.strip() or not words:
+            continue
+        words, redacted = redact_visible_injection(words)
+        if redacted:
+            page.quarantined = (
+                f"{page.quarantined}\n{redacted}" if page.quarantined else redacted
+            )
+            page.reasons = sorted(set(page.reasons) | {"visible_injection"})
+        text = filter_region_text(region_name, words)
+        if not text.strip():
+            continue
+        page.text = f"{page.text}\n{text}" if page.text else text
+        page.visible_alnum = sum(c.isalnum() for c in page.text)
+        page.reasons.append(reason)
+        break
 
 
 def _tidy(s: str) -> str:

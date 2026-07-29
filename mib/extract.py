@@ -19,6 +19,7 @@ posteriors rather than adjudicating on a guess.
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 
 from rapidfuzz import fuzz
@@ -41,6 +42,26 @@ LABELS = {
     "fee_status": ["fee status", "fee", "payment status", "payment"],
     "receipt_date": ["date received", "received", "receipt date", "intake date", "date of receipt"],
 }
+
+_VISIBLE_ISO_DATE = re.compile(r"\b20\d{2}[-/]\d{2}[-/]\d{2}\b")
+
+
+def unique_visible_iso_date(text: str) -> str:
+    """Return one unambiguous, calendar-valid ISO date visible in ``text``.
+
+    This is a deliberately low-trust recovery primitive for damaged form pages
+    whose arrival label was destroyed while the date itself survived. It does
+    not guess among multiple dates and does not repair digits.
+    """
+    dates: set[str] = set()
+    for raw in _VISIBLE_ISO_DATE.findall(text or ""):
+        value = raw.replace("/", "-")
+        try:
+            dt.date.fromisoformat(value)
+        except ValueError:
+            continue
+        dates.add(value)
+    return next(iter(dates)) if len(dates) == 1 else ""
 
 
 # A label word this similar to the real one is the real one, mis-read. Only
@@ -317,8 +338,13 @@ def extract_fields(text: str, policy, words=None) -> dict[str, tuple[str, float]
         # layer a sharper posterior than the evidence supports.
         out["risk_flags"] = (value, round(min(conf, fuzzy_conf), 4))
     else:
+        risk_windows = [
+            w.strip()
+            for w in windows("risk_flags")
+            if len(re.sub(r"[^A-Za-z]", "", w)) >= 6
+        ]
         windowed = _first_confident(
-            [(w.strip(), 0.8) for w in windows("risk_flags") if w.strip()]
+            [(w, 0.8) for w in risk_windows]
         )
         out["risk_flags"] = normalize_flags(windowed[0], flag_vocab) if windowed[0] else ("none", 0.7)
 
@@ -370,6 +396,22 @@ def extract_fields(text: str, policy, words=None) -> dict[str, tuple[str, float]
 # explicit Finding line, so the manual's "sample denial" watermark trap — which
 # is a watermark, not a finding — cannot trigger it.
 _FINDING_RE = re.compile(r"Finding\s*:?\s*(APPROVED|DENIED|NEEDS[_ ]REVIEW)", re.I)
+_FINDING_VALUES = ("APPROVED", "DENIED", "NEEDS_REVIEW")
+_FUZZY_FINDING_LABEL_MIN = 80.0
+_FUZZY_FINDING_DAMAGED_LABEL_MIN = 65.0
+_FUZZY_FINDING_MIN = 84.0
+_NON_FINDING_LABEL_WORDS = {"binding", "funding", "pending"}
+_NEGATED_APPROVAL_RE = re.compile(
+    r"\b(?:UNAPPROVED|DISAPPROVED)\b|\bNOT[\s_-]+APPROVED\b",
+    re.I,
+)
+_RISK_DAMAGE_MARKER_RE = re.compile(
+    r"[\[\{]\s*(?:RISK|FISK)\s+PANEL\b"
+    r"|(?:RISK|FISK)\s+PANEL\s+"
+    r"(?:MISSING|MISSI\w*|ILLEGIBLE|OBSCURED)"
+    r"|BIOMETRIC\w*\s+(?:MISSING|ILLEGIBLE|OBSCURED)",
+    re.I,
+)
 
 
 def _extract_finding(text: str) -> tuple[str, float]:
@@ -386,6 +428,166 @@ def _extract_finding(text: str) -> tuple[str, float]:
     # Multiple disagreeing notes are genuine ambiguity — say so.
     distinct = {m.upper().replace(" ", "_") for m in matches}
     return value, 1.0 if len(distinct) == 1 else 0.5
+
+
+def extract_fuzzy_finding(text: str) -> tuple[str, float]:
+    """Recover one damaged, label-anchored adjudicator finding.
+
+    This helper is intentionally not called by :func:`extract_fields`, because
+    fuzzy decision words are rank-1 evidence and must be scoped by the caller
+    to a page already typed as an adjudicator note. Exact parsing always runs
+    first. Multiple distinct fuzzy decisions are ambiguous and abstain.
+    """
+    candidates: list[tuple[float, str]] = []
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        word_matches = list(re.finditer(r"[A-Za-z_]{3,}", line))
+        words = [match.group() for match in word_matches]
+        anchors: list[tuple[float, int, bool]] = []
+        for start, word in enumerate(words):
+            delimiter_end = (
+                word_matches[start + 1].start()
+                if start + 1 < len(word_matches)
+                else len(line)
+            )
+            delimiter = line[word_matches[start].end() : delimiter_end]
+            anchors.append(
+                (
+                    fuzz.ratio(word.casefold(), "finding"),
+                    start + 1,
+                    bool(re.search(r"[:.]", delimiter)),
+                )
+            )
+            if start + 1 < len(words):
+                delimiter_end = (
+                    word_matches[start + 2].start()
+                    if start + 2 < len(word_matches)
+                    else len(line)
+                )
+                delimiter = line[word_matches[start + 1].end() : delimiter_end]
+                anchors.append(
+                    (
+                        fuzz.ratio(
+                            (word + words[start + 1]).casefold(), "finding"
+                        ),
+                        start + 2,
+                        bool(re.search(r"[:.]", delimiter)),
+                    )
+                )
+        valid_anchors = [
+            (score, end, delimited)
+            for score, end, delimited in anchors
+            if (
+                score >= _FUZZY_FINDING_LABEL_MIN
+                or (
+                    delimited
+                    and score >= _FUZZY_FINDING_DAMAGED_LABEL_MIN
+                )
+            )
+            and words[end - 1].casefold() not in _NON_FINDING_LABEL_WORDS
+        ]
+        if not valid_anchors:
+            continue
+        _label_score, label_end, _delimited = max(valid_anchors)
+
+        # The decision must immediately follow its damaged Finding label.
+        # Searching the whole line lets ordinary prose such as "Sponsor
+        # funding approved by treasury" manufacture rank-1 evidence.
+        value_words = words[label_end:]
+        windows = [
+            " ".join(value_words[:width])
+            for width in (1, 2, 3)
+            if len(value_words) >= width
+        ]
+        # Layout OCR may put a bare decision on the line after a label-only
+        # row. Do not jump to the next line when this one already has prose.
+        if not value_words and index + 1 < len(lines):
+            windows.append(lines[index + 1])
+
+        for window in windows:
+            if _NEGATED_APPROVAL_RE.search(window):
+                continue
+            compact = re.sub(r"[^A-Z]", "", window.upper())
+            if len(compact) < 5:
+                continue
+            for value in _FINDING_VALUES:
+                score = fuzz.ratio(
+                    compact, re.sub(r"[^A-Z]", "", value)
+                )
+                if score >= _FUZZY_FINDING_MIN:
+                    candidates.append((score, value))
+
+    values = {value for _score, value in candidates}
+    if len(values) != 1:
+        return "", 0.0
+    value = next(iter(values))
+    confidence = max(
+        score for score, candidate in candidates if candidate == value
+    ) / 100.0
+    # Exact readings are confidence 1.0. A fuzzy recovery must never tie one
+    # and win merely because APPROVED sorts before DENIED.
+    return value, round(min(confidence, 0.95), 4)
+
+
+_REASON_FINDING_TEMPLATES = (
+    (
+        "APPROVED",
+        "clean or exception qualified packet",
+        90.0,
+        ("clean", "exception", "packet"),
+    ),
+    (
+        "NEEDS_REVIEW",
+        "packet contains damaged or contradictory visible evidence",
+        70.0,
+        ("packet", "damaged", "contradictory", "visible", "evidence"),
+    ),
+)
+_REASON_FINDING_MARGIN = 15.0
+
+
+def extract_reason_finding(text: str) -> tuple[str, float]:
+    """Recover a finding from two explicit, class-pure note reasons.
+
+    This is a last resort for an already-typed adjudicator note after exact and
+    fuzzy Finding parsing both abstain. The two fixed phrases are direct
+    disposition statements, not arbitrary policy inference. A unique match
+    must clear its class-specific threshold and beat the alternative by a wide
+    margin; denial reasons are deliberately excluded because their free-form
+    policy prose is not a bounded template.
+    """
+    normalized = " ".join(re.findall(r"[a-z]+", (text or "").casefold()))
+    if not normalized:
+        return "", 0.0
+    tokens = set(normalized.split())
+    scored = sorted(
+        (
+            (
+                max(
+                    fuzz.partial_ratio(template, normalized),
+                    fuzz.token_set_ratio(template, normalized),
+                )
+                if all(anchor in tokens for anchor in required)
+                else 0.0
+            ),
+            value,
+            minimum,
+        )
+        for value, template, minimum, required in _REASON_FINDING_TEMPLATES
+    )
+    best_score, best_value, best_minimum = scored[-1]
+    second_score = scored[-2][0]
+    if (
+        best_score < best_minimum
+        or best_score - second_score < _REASON_FINDING_MARGIN
+    ):
+        return "", 0.0
+    return best_value, round(min(best_score / 100.0, 0.9), 4)
+
+
+def has_risk_damage_marker(text: str) -> bool:
+    """Whether the packet explicitly says its risk evidence is unavailable."""
+    return bool(_RISK_DAMAGE_MARKER_RE.search(text or ""))
 
 
 # "except for DIP-1 packets with a valid diplomatic note" (FIELD_MANUAL.md).

@@ -63,6 +63,21 @@ class PolicyRoutingTests(unittest.TestCase):
             "review_flags",
         )
 
+    def test_missing_risk_panel_is_not_treated_as_clean(self):
+        self.assertEqual(
+            self.terminal(risk_evidence_missing=True),
+            "risk_evidence_missing",
+        )
+
+    def test_visible_flag_outranks_missing_panel_marker(self):
+        self.assertEqual(
+            self.terminal(
+                risk_flags="active_warrant",
+                risk_evidence_missing=True,
+            ),
+            "disqualifying_flag",
+        )
+
     # --- DIP-1 x embargoed world ---------------------------------------
 
     def test_embargoed_dip_is_its_own_terminal(self):

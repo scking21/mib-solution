@@ -170,6 +170,8 @@ cascade:
     predicate: is_fee_waived_without_basis
   - terminal: review_flags            # [manual] review-only flags
     predicate: has_review_flag
+  - terminal: risk_evidence_missing   # [manual] explicit damaged/missing panel
+    predicate: is_risk_evidence_missing
   - terminal: med3_no_check           # [manual] MED-3 requires a clean biohazard
     predicate: is_med3_no_clean_check # check; none is visible in the packet
   - terminal: clean                   # fallthrough
@@ -199,4 +201,5 @@ cascade:
 # This is a rule, not a tuned threshold: the posterior below it stays honest and
 # the constraint is stated here where a reviewer can see and disagree with it.
 never_approve_terminals:
+  - risk_evidence_missing
   - med3_no_check

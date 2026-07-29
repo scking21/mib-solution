@@ -71,6 +71,9 @@ class Case:
     # Packet explicitly states a clean/negative biohazard check. Training data
     # never does; kept so a private packet that does cannot hit med3_no_check.
     has_clean_biohazard_check: bool = False
+    # A visible damage placeholder says the risk panel is missing or obscured.
+    # This is missing required evidence, not a clean "none" reading.
+    risk_evidence_missing: bool = False
     sponsor_revoked_by_document: bool = False
     extras: dict = field(default_factory=dict)
 
@@ -249,6 +252,9 @@ class Policy:
 
     def has_review_flag(self, c: Case) -> bool:
         return bool(parse_flags(c.risk_flags) & self.review_flags)
+
+    def is_risk_evidence_missing(self, c: Case) -> bool:
+        return c.risk_evidence_missing
 
     def is_med3_no_clean_check(self, c: Case) -> bool:
         # "MED-3 ... requires clean biohazard check." No training packet ever
