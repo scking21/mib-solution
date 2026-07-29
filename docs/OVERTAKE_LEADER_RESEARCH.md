@@ -25,6 +25,48 @@ Tyler's trusted-text plus structured-model architecture, use Zubal's
 expected-value decision discipline, and select everything under grouped,
 nested validation with a catastrophic-false-approval constraint.
 
+## Direct Tyler source audit and measured transfer
+
+Tyler's repository became available during the follow-up audit. Snapshot
+`8dcd713` includes the trained artifact, complete OOF report, training code, and
+commit history. Its reported honest component scores are:
+
+| Section | Tyler OOF |
+|---|---:|
+| Extraction | 44.274444 |
+| Classification | 66.720000 |
+| Calibration | 15.980228 |
+| Total | 126.974672 |
+
+The source shows that the latest review-to-approval specialist is small:
+12/295 eligible review cases routed, nine true approvals, three true reviews,
+zero denied cases, for +0.33 classification. Tyler's larger advantage is the
+stack around it: dual OCR views, fold-local field correction, word/character
+text probabilities, corrected-record Extra Trees probabilities, emitted-row
+guardrails, and a separately cross-fitted model of final-decision correctness.
+
+Four bounded transfers were tested against this solution's frozen evidence:
+
+| Candidate | Repeated result | Decision |
+|---|---:|---|
+| Naive trusted-text blend, weight 0.1 | -0.104 combined; 2/5 wins | Reject |
+| Review-to-denial text specialist | +0.017 combined; 3/5 wins | Reject |
+| Review-to-approval text specialist | +0.012 combined; 1/5 wins | Reject |
+| Final-correctness calibration | **+0.633 combined; 5/5 wins** | Keep |
+
+The correctness model changes confidence only. It preserved classification and
+false approvals exactly, passed a shuffled-correctness negative control, and
+then repeated under 226 template/damage groups:
+
+```text
+random repeated:   80.697907 -> 81.331138  (+0.633231), 5/5
+grouped repeated:  80.381089 -> 80.950423  (+0.569334), 5/5
+```
+
+This is the first measured Tyler-derived winner for the current solution. It
+is not yet part of the runtime. Exact OOF rows and hashes are preserved under
+`handoff-artifacts/tyler-correctness-20260729/`.
+
 ## Evidence reviewed
 
 | Submission | Public train | Honest or held-out signal | Important technique |
@@ -85,8 +127,8 @@ credible private-winning strategy and may fail manual anti-gaming review.
 
 ## Why the likely private leader transfers
 
-Tyler's public repository is no longer available at its submitted URL, but the
-technical memo remains available on PR 25.
+Tyler's public repository and submitted technical memo were both available in
+the follow-up snapshot.
 
 The pipeline uses:
 
