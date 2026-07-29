@@ -64,7 +64,6 @@ PROMPT_LINE_RE = re.compile(
 )
 
 TEXT_WEIGHTS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6)
-DENY_THRESHOLDS = (0.55, 0.65, 0.75, 0.85)
 
 
 def sha256(path: Path) -> str:
@@ -196,43 +195,6 @@ def candidate_name(weight: float, *, shuffled: bool = False) -> str:
     return f"{prefix}_{weight:.1f}"
 
 
-def deny_candidate_name(threshold: float, *, shuffled: bool = False) -> str:
-    prefix = "shuffled_deny" if shuffled else "review_deny"
-    return f"{prefix}_{threshold:.2f}"
-
-
-def apply_review_deny_specialist(
-    predictions: list[str],
-    confidence: list[float],
-    model_probability: np.ndarray,
-    settled: np.ndarray,
-    threshold: float,
-) -> tuple[list[str], list[float], int]:
-    """Route only uncertain reviews to denial; never create an approval."""
-    denied_index = list(CLASSES).index("DENIED")
-    approved_index = list(CLASSES).index("APPROVED")
-    review_index = list(CLASSES).index("NEEDS_REVIEW")
-    out_prediction = list(predictions)
-    out_confidence = list(confidence)
-    changed = 0
-    for index, prediction in enumerate(predictions):
-        probability = model_probability[index]
-        denied = float(probability[denied_index])
-        if (
-            not settled[index]
-            and prediction == "NEEDS_REVIEW"
-            and denied >= threshold
-            and denied > float(probability[approved_index])
-            and denied > float(probability[review_index])
-        ):
-            out_prediction[index] = "DENIED"
-            # Confidence means probability that the final action is correct,
-            # not probability of the DENIED class. Until a correctness model
-            # is cross-fitted, preserve the frozen baseline confidence.
-            changed += 1
-    return out_prediction, out_confidence, changed
-
-
 def paired_gate(
     candidate_rows: list[dict],
     baseline_rows: list[dict],
@@ -354,14 +316,6 @@ def main() -> int:
             candidate_name(weight, shuffled=True): []
             for weight in TEXT_WEIGHTS
         },
-        **{
-            deny_candidate_name(threshold): []
-            for threshold in DENY_THRESHOLDS
-        },
-        **{
-            deny_candidate_name(threshold, shuffled=True): []
-            for threshold in DENY_THRESHOLDS
-        },
     }
     per_repeat_predictions: dict[str, list[dict]] = {
         name: [] for name in result_rows
@@ -481,57 +435,24 @@ def main() -> int:
                     }
                 )
 
-        for threshold in DENY_THRESHOLDS:
-            for shuffled, model_probability in (
-                (False, oof_text_model),
-                (True, oof_shuffled_model),
-            ):
-                name = deny_candidate_name(
-                    threshold,
-                    shuffled=shuffled,
-                )
-                prediction, confidence, _changed = apply_review_deny_specialist(
-                    base_prediction,
-                    base_confidence,
-                    model_probability,
-                    settled,
-                    threshold,
-                )
-                finding_changes += sum(
-                    settled[index]
-                    and prediction[index] != base_prediction[index]
-                    for index in range(len(y))
-                )
-                result_rows[name].append(metrics(y, prediction, confidence))
-                per_repeat_predictions[name].append(
-                    {
-                        "prediction": prediction,
-                        "confidence": confidence,
-                    }
-                )
-
     summaries = {
         name: summarise(rows) for name, rows in result_rows.items()
     }
     baseline_rows = result_rows["base_blend"]
-    gates = {}
-    negative_control_gates = {}
-    for weight in TEXT_WEIGHTS:
-        name = candidate_name(weight)
-        gates[name] = paired_gate(result_rows[name], baseline_rows)
-        shuffled_name = candidate_name(weight, shuffled=True)
-        negative_control_gates[shuffled_name] = paired_gate(
-            result_rows[shuffled_name],
+    gates = {
+        candidate_name(weight): paired_gate(
+            result_rows[candidate_name(weight)],
             baseline_rows,
         )
-    for threshold in DENY_THRESHOLDS:
-        name = deny_candidate_name(threshold)
-        gates[name] = paired_gate(result_rows[name], baseline_rows)
-        shuffled_name = deny_candidate_name(threshold, shuffled=True)
-        negative_control_gates[shuffled_name] = paired_gate(
-            result_rows[shuffled_name],
+        for weight in TEXT_WEIGHTS
+    }
+    negative_control_gates = {
+        candidate_name(weight, shuffled=True): paired_gate(
+            result_rows[candidate_name(weight, shuffled=True)],
             baseline_rows,
         )
+        for weight in TEXT_WEIGHTS
+    }
 
     safe = [
         (name, summaries[name])
@@ -618,7 +539,6 @@ def main() -> int:
             "outer_seeds": [1000 + repeat for repeat in range(args.repeats)],
             "base_blend_weight": BLEND_WEIGHT,
             "text_weights": list(TEXT_WEIGHTS),
-            "deny_thresholds": list(DENY_THRESHOLDS),
             "mask_entities": args.mask_entities,
             "identity_audit": dict(identity_audit),
         },
