@@ -27,6 +27,7 @@ import json
 import math
 import re
 import sys
+import warnings
 from collections import Counter
 from pathlib import Path
 
@@ -64,6 +65,12 @@ PROMPT_LINE_RE = re.compile(
 )
 
 TEXT_WEIGHTS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6)
+CALIBRATOR_NAMES = (
+    "correctness_linear_0.0",
+    "correctness_blend_0.5",
+    "correctness_tree_1.0",
+)
+SHUFFLED_CALIBRATOR_NAME = "shuffled_correctness_0.5"
 
 
 def sha256(path: Path) -> str:
@@ -72,6 +79,12 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def json_default(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(f"cannot serialize {type(value).__name__}")
 
 
 def trusted_model_text(packet, *, mask_entities: bool = False) -> str:
@@ -195,6 +208,97 @@ def candidate_name(weight: float, *, shuffled: bool = False) -> str:
     return f"{prefix}_{weight:.1f}"
 
 
+def confidence_features(
+    base_probability: np.ndarray,
+    oof_posterior: np.ndarray,
+    oof_base_model: np.ndarray,
+    predictions: list[str],
+    confidence: list[float],
+    settled: np.ndarray,
+) -> np.ndarray:
+    """Visible, identity-free features for predicting final correctness."""
+    sorted_probability = np.sort(base_probability, axis=1)
+    margin = sorted_probability[:, -1] - sorted_probability[:, -2]
+    disagreement = np.abs(oof_posterior - oof_base_model).sum(axis=1) / 2.0
+    predicted_one_hot = np.column_stack(
+        [
+            np.asarray([prediction == label for prediction in predictions])
+            for label in CLASSES
+        ]
+    )
+    features = np.column_stack(
+        [
+            base_probability,
+            oof_posterior,
+            oof_base_model,
+            np.abs(oof_posterior - oof_base_model),
+            np.asarray(confidence),
+            margin,
+            disagreement,
+            predicted_one_hot,
+            settled.astype(float),
+        ]
+    )
+    return np.clip(
+        np.nan_to_num(features, nan=0.0, posinf=1_000_000.0, neginf=-1_000_000.0),
+        -1_000_000.0,
+        1_000_000.0,
+    )
+
+
+def crossfit_correctness(
+    features: np.ndarray,
+    correctness: np.ndarray,
+    *,
+    repeat: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cross-fit Tyler-style linear and tree correctness probabilities."""
+    from sklearn.ensemble import ExtraTreesClassifier
+    from sklearn.linear_model import Ridge
+    from sklearn.model_selection import StratifiedKFold, cross_val_predict
+
+    cv = StratifiedKFold(
+        n_splits=5,
+        shuffle=True,
+        random_state=9000 + repeat,
+    )
+    linear = Ridge(alpha=10.0)
+    tree = ExtraTreesClassifier(
+        n_estimators=300,
+        min_samples_leaf=5,
+        max_features=0.8,
+        class_weight="balanced",
+        n_jobs=1,
+        random_state=11000 + repeat,
+    )
+    # Apple's BLAS can leave floating-point status flags set after a safe dense
+    # dot product. The bounded [0, 1] feature matrix cannot overflow here; still
+    # reject any genuinely non-finite result immediately after fitting.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        linear_probability = cross_val_predict(
+            linear,
+            features,
+            correctness,
+            cv=cv,
+            method="predict",
+        )
+    linear_probability = np.clip(linear_probability, 0.0, 1.0)
+    tree_probability = cross_val_predict(
+        tree,
+        features,
+        correctness,
+        cv=cv,
+        method="predict_proba",
+    )[:, 1]
+    if not (
+        np.isfinite(linear_probability).all()
+        and np.isfinite(tree_probability).all()
+    ):
+        raise RuntimeError("correctness calibrator produced non-finite values")
+    return linear_probability, tree_probability
+
+
 def paired_gate(
     candidate_rows: list[dict],
     baseline_rows: list[dict],
@@ -316,6 +420,8 @@ def main() -> int:
             candidate_name(weight, shuffled=True): []
             for weight in TEXT_WEIGHTS
         },
+        **{name: [] for name in CALIBRATOR_NAMES},
+        SHUFFLED_CALIBRATOR_NAME: [],
     }
     per_repeat_predictions: dict[str, list[dict]] = {
         name: [] for name in result_rows
@@ -405,6 +511,58 @@ def main() -> int:
             }
         )
 
+        calibration_features = confidence_features(
+            base_probability,
+            oof_posterior,
+            oof_base_model,
+            base_prediction,
+            base_confidence,
+            settled,
+        )
+        if repeat == 0:
+            print(
+                "confidence_features "
+                f"dtype={calibration_features.dtype} "
+                f"finite={np.isfinite(calibration_features).all()} "
+                f"min={calibration_features.min():.6g} "
+                f"max={calibration_features.max():.6g}",
+                file=sys.stderr,
+            )
+        correctness = np.asarray(base_prediction) == y
+        linear_confidence, tree_confidence = crossfit_correctness(
+            calibration_features,
+            correctness,
+            repeat=repeat,
+        )
+        calibrated_confidences = {
+            "correctness_linear_0.0": linear_confidence,
+            "correctness_blend_0.5": (
+                0.5 * linear_confidence + 0.5 * tree_confidence
+            ),
+            "correctness_tree_1.0": tree_confidence,
+        }
+        shuffled_correctness = correctness[
+            np.random.default_rng(50000 + repeat).permutation(len(correctness))
+        ]
+        shuffled_linear, shuffled_tree = crossfit_correctness(
+            calibration_features,
+            shuffled_correctness,
+            repeat=100 + repeat,
+        )
+        calibrated_confidences[SHUFFLED_CALIBRATOR_NAME] = (
+            0.5 * shuffled_linear + 0.5 * shuffled_tree
+        )
+        for name, calibrated_confidence in calibrated_confidences.items():
+            result_rows[name].append(
+                metrics(y, base_prediction, calibrated_confidence)
+            )
+            per_repeat_predictions[name].append(
+                {
+                    "prediction": base_prediction,
+                    "confidence": calibrated_confidence,
+                }
+            )
+
         for weight in TEXT_WEIGHTS:
             for shuffled, model_probability in (
                 (False, oof_text_model),
@@ -440,18 +598,27 @@ def main() -> int:
     }
     baseline_rows = result_rows["base_blend"]
     gates = {
-        candidate_name(weight): paired_gate(
-            result_rows[candidate_name(weight)],
+        name: paired_gate(
+            result_rows[name],
             baseline_rows,
         )
-        for weight in TEXT_WEIGHTS
+        for name in (
+            *[candidate_name(weight) for weight in TEXT_WEIGHTS],
+            *CALIBRATOR_NAMES,
+        )
     }
     negative_control_gates = {
-        candidate_name(weight, shuffled=True): paired_gate(
-            result_rows[candidate_name(weight, shuffled=True)],
+        name: paired_gate(
+            result_rows[name],
             baseline_rows,
         )
-        for weight in TEXT_WEIGHTS
+        for name in (
+            *[
+                candidate_name(weight, shuffled=True)
+                for weight in TEXT_WEIGHTS
+            ],
+            SHUFFLED_CALIBRATOR_NAME,
+        )
     }
 
     safe = [
@@ -539,6 +706,7 @@ def main() -> int:
             "outer_seeds": [1000 + repeat for repeat in range(args.repeats)],
             "base_blend_weight": BLEND_WEIGHT,
             "text_weights": list(TEXT_WEIGHTS),
+            "correctness_calibrators": list(CALIBRATOR_NAMES),
             "mask_entities": args.mask_entities,
             "identity_audit": dict(identity_audit),
         },
@@ -558,7 +726,10 @@ def main() -> int:
         "chosen_oof": chosen_oof,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(output, indent=2, sort_keys=True) + "\n")
+    args.out.write_text(
+        json.dumps(output, indent=2, sort_keys=True, default=json_default)
+        + "\n"
+    )
 
     print(f"\nresearch_score: {chosen_summary['combined']:.6f}")
     print(f"classification: {chosen_summary['classification']:.6f}")
