@@ -252,7 +252,7 @@ def crossfit_correctness(
     *,
     repeat: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cross-fit Tyler-style linear and tree correctness probabilities."""
+    """Cross-fit public-leader-style correctness probabilities."""
     from sklearn.ensemble import ExtraTreesClassifier
     from sklearn.linear_model import Ridge
     from sklearn.model_selection import StratifiedKFold, cross_val_predict

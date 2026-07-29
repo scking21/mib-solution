@@ -105,6 +105,12 @@ evidence recovery from decision-making:
 The measurements behind these choices, including rejected approaches, are in
 [`docs/RECON.md`](docs/RECON.md).
 
+## Attribution
+
+Public challenge participants whose submissions and research informed the
+comparative experiments are credited, with source links, in
+[`ATTRIBUTION.md`](ATTRIBUTION.md).
+
 ## Reproduce checks
 
 From this repository, with the challenge repository at

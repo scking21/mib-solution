@@ -65,7 +65,7 @@ grouped repeated:  80.381089 -> 80.950423  (+0.569334), 5/5
 
 This is the first measured Tyler-derived winner for the current solution. It
 is not yet part of the runtime. Exact OOF rows and hashes are preserved under
-`handoff-artifacts/tyler-correctness-20260729/`.
+`handoff-artifacts/correctness-calibration-20260729/`.
 
 ## Evidence reviewed
 
