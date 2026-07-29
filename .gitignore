@@ -6,3 +6,5 @@ out/
 *.zip
 .venv/
 .DS_Store
+run.log
+results.tsv
