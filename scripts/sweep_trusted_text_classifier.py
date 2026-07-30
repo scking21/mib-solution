@@ -228,6 +228,7 @@ def confidence_features(
     )
     confidence_by_prediction = np.asarray(confidence)[:, None] * predicted_one_hot
     margin_by_prediction = margin[:, None] * predicted_one_hot
+    disagreement_by_prediction = disagreement[:, None] * predicted_one_hot
     features = np.column_stack(
         [
             base_probability,
@@ -239,6 +240,7 @@ def confidence_features(
             disagreement,
             confidence_by_prediction,
             margin_by_prediction,
+            disagreement_by_prediction,
             predicted_one_hot,
             settled.astype(float),
         ]
