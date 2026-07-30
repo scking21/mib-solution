@@ -1,5 +1,5 @@
 {
-  "tag": "tyler-text-20260729",
+  "tag": "correctness-calibration-20260729",
   "modifiable_files": [
     "scripts/sweep_trusted_text_classifier.py"
   ],
