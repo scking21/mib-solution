@@ -470,11 +470,12 @@ def main() -> int:
                 ]
 
             random_state = 30000 + repeat * 100 + outer_fold
-            oof_base_model[test_idx] = fit_model_predict(
+            active_test_idx = test_idx[~settled[test_idx]]
+            oof_base_model[active_test_idx] = fit_model_predict(
                 static_base[train_idx],
                 y[train_idx],
                 settled[train_idx],
-                static_base[test_idx],
+                static_base[active_test_idx],
                 random_state,
             )
             oof_text_model[test_idx] = aligned_text_probabilities(
@@ -511,17 +512,30 @@ def main() -> int:
             }
         )
 
+        active = ~settled
+        active_prediction = [
+            prediction
+            for prediction, is_active in zip(base_prediction, active)
+            if is_active
+        ]
+        active_confidence = [
+            confidence
+            for confidence, is_active in zip(base_confidence, active)
+            if is_active
+        ]
         calibration_features = confidence_features(
-            base_probability,
-            oof_posterior,
-            oof_base_model,
-            base_prediction,
-            base_confidence,
-            settled,
+            base_probability[active],
+            oof_posterior[active],
+            oof_base_model[active],
+            active_prediction,
+            active_confidence,
+            settled[active],
         )
         if repeat == 0:
             print(
                 "confidence_features "
+                f"rows={len(calibration_features)} "
+                f"settled_bypassed={int(settled.sum())} "
                 f"dtype={calibration_features.dtype} "
                 f"finite={np.isfinite(calibration_features).all()} "
                 f"min={calibration_features.min():.6g} "
@@ -531,27 +545,52 @@ def main() -> int:
         correctness = np.asarray(base_prediction) == y
         linear_confidence, tree_confidence = crossfit_correctness(
             calibration_features,
-            correctness,
+            correctness[active],
             repeat=repeat,
         )
-        calibrated_confidences = {
+        active_calibrated_confidences = {
             "correctness_linear_0.0": linear_confidence,
             "correctness_blend_0.5": (
                 0.5 * linear_confidence + 0.5 * tree_confidence
             ),
             "correctness_tree_1.0": tree_confidence,
         }
-        shuffled_correctness = correctness[
-            np.random.default_rng(50000 + repeat).permutation(len(correctness))
+        active_correctness = correctness[active]
+        shuffled_correctness = active_correctness[
+            np.random.default_rng(50000 + repeat).permutation(
+                len(active_correctness)
+            )
         ]
         shuffled_linear, shuffled_tree = crossfit_correctness(
             calibration_features,
             shuffled_correctness,
             repeat=100 + repeat,
         )
-        calibrated_confidences[SHUFFLED_CALIBRATOR_NAME] = (
+        active_calibrated_confidences[SHUFFLED_CALIBRATOR_NAME] = (
             0.5 * shuffled_linear + 0.5 * shuffled_tree
         )
+        baseline_confidence = np.asarray(base_confidence, dtype=float)
+        calibrated_confidences = {}
+        for name, active_calibrated in active_calibrated_confidences.items():
+            calibrated_confidence = baseline_confidence.copy()
+            calibrated_confidence[active] = active_calibrated
+            if not np.array_equal(
+                calibrated_confidence[settled],
+                baseline_confidence[settled],
+            ):
+                raise RuntimeError(
+                    "finding-settled confidence changed during calibration"
+                )
+            if not (
+                np.isfinite(calibrated_confidence).all()
+                and ((0.0 <= calibrated_confidence).all())
+                and ((calibrated_confidence <= 1.0).all())
+            ):
+                raise RuntimeError(
+                    "runtime-equivalent confidence is non-finite or out of bounds"
+                )
+            calibrated_confidences[name] = calibrated_confidence
+
         for name, calibrated_confidence in calibrated_confidences.items():
             result_rows[name].append(
                 metrics(y, base_prediction, calibrated_confidence)
@@ -645,8 +684,11 @@ def main() -> int:
         chosen_name = "base_blend"
         chosen_summary = summaries[chosen_name]
 
-    negative_control_passes = any(
-        gate["passes"] for gate in negative_control_gates.values()
+    shuffled_correctness_wins = negative_control_gates[
+        SHUFFLED_CALIBRATOR_NAME
+    ]["combined_wins"]
+    negative_control_passes = (
+        shuffled_correctness_wins != 0
     )
     promotion_candidate = (
         chosen_name != "base_blend"
@@ -707,6 +749,8 @@ def main() -> int:
             "base_blend_weight": BLEND_WEIGHT,
             "text_weights": list(TEXT_WEIGHTS),
             "correctness_calibrators": list(CALIBRATOR_NAMES),
+            "calibration_scope": "non_finding_settled_only",
+            "settled_confidence": "baseline_unchanged",
             "mask_entities": args.mask_entities,
             "identity_audit": dict(identity_audit),
         },
