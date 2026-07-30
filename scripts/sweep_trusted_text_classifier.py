@@ -495,8 +495,24 @@ def main() -> int:
             (1.0 - BLEND_WEIGHT) * oof_posterior
             + BLEND_WEIGHT * oof_base_model
         )
+        runtime_probability = base_probability.copy()
+        runtime_probability[settled] = oof_posterior[settled]
+        if not np.array_equal(
+            oof_base_model[settled],
+            np.zeros_like(oof_base_model[settled]),
+        ):
+            raise RuntimeError(
+                "finding-settled rows unexpectedly received HGB probabilities"
+            )
+        if not np.array_equal(
+            runtime_probability[settled],
+            oof_posterior[settled],
+        ):
+            raise RuntimeError(
+                "finding-settled rows did not retain the policy posterior"
+            )
         base_prediction, base_confidence = predict_from_probabilities(
-            base_probability,
+            runtime_probability,
             terminals_array,
             settled,
             oof_posterior,
@@ -513,23 +529,13 @@ def main() -> int:
         )
 
         active = ~settled
-        active_prediction = [
-            prediction
-            for prediction, is_active in zip(base_prediction, active)
-            if is_active
-        ]
-        active_confidence = [
-            confidence
-            for confidence, is_active in zip(base_confidence, active)
-            if is_active
-        ]
         calibration_features = confidence_features(
-            base_probability[active],
-            oof_posterior[active],
-            oof_base_model[active],
-            active_prediction,
-            active_confidence,
-            settled[active],
+            runtime_probability,
+            oof_posterior,
+            oof_base_model,
+            base_prediction,
+            base_confidence,
+            settled,
         )
         if repeat == 0:
             print(
@@ -545,7 +551,7 @@ def main() -> int:
         correctness = np.asarray(base_prediction) == y
         linear_confidence, tree_confidence = crossfit_correctness(
             calibration_features,
-            correctness[active],
+            correctness,
             repeat=repeat,
         )
         active_calibrated_confidences = {
@@ -555,10 +561,9 @@ def main() -> int:
             ),
             "correctness_tree_1.0": tree_confidence,
         }
-        active_correctness = correctness[active]
-        shuffled_correctness = active_correctness[
+        shuffled_correctness = correctness[
             np.random.default_rng(50000 + repeat).permutation(
-                len(active_correctness)
+                len(correctness)
             )
         ]
         shuffled_linear, shuffled_tree = crossfit_correctness(
@@ -573,7 +578,7 @@ def main() -> int:
         calibrated_confidences = {}
         for name, active_calibrated in active_calibrated_confidences.items():
             calibrated_confidence = baseline_confidence.copy()
-            calibrated_confidence[active] = active_calibrated
+            calibrated_confidence[active] = active_calibrated[active]
             if not np.array_equal(
                 calibrated_confidence[settled],
                 baseline_confidence[settled],
@@ -749,7 +754,8 @@ def main() -> int:
             "base_blend_weight": BLEND_WEIGHT,
             "text_weights": list(TEXT_WEIGHTS),
             "correctness_calibrators": list(CALIBRATOR_NAMES),
-            "calibration_scope": "non_finding_settled_only",
+            "calibration_fit_scope": "all_cases_policy_only_settled",
+            "calibration_application_scope": "non_finding_settled_only",
             "settled_confidence": "baseline_unchanged",
             "mask_entities": args.mask_entities,
             "identity_audit": dict(identity_audit),
