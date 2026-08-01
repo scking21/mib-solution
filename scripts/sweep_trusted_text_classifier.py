@@ -79,6 +79,13 @@ CALIBRATOR_NAMES = (
     # which is far coarser than this and does not close it.
     "correctness_evidence_linear_0.0",
     "correctness_evidence_blend_0.5",
+    # patelchanakya's published construction: a LOGISTIC correctness model with a
+    # per-class isotonic correction, reported at +2.81 calibration. Ours is a
+    # Ridge, which fits the correctness indicator by least squares and is not a
+    # probability model; logistic + isotonic is a different object, not a wider
+    # feature set, so the evidence-feature null result does not cover it.
+    "correctness_logitiso_0.5",
+    "correctness_logitiso_evidence_0.6",
 )
 SHUFFLED_CALIBRATOR_NAME = "shuffled_correctness_0.5"
 
@@ -248,6 +255,55 @@ def confidence_features(
             )
         )
     return np.vstack(rows)
+
+
+def crossfit_logit_isotonic(
+    features: np.ndarray,
+    correctness: np.ndarray,
+    predictions: list[str],
+    *,
+    repeat: int,
+) -> np.ndarray:
+    """Logistic correctness model with a per-class isotonic correction.
+
+    Cross-fitted like `crossfit_correctness`, so the returned probabilities are
+    out of fold. The isotonic stage is fitted separately per emitted label
+    because the three classes have very different correctness base rates, which
+    is the "per-class" part of the published construction.
+    """
+    from sklearn.calibration import IsotonicRegression
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import StratifiedKFold, cross_val_predict
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=9000 + repeat)
+    model = make_pipeline(
+        StandardScaler(),
+        LogisticRegression(max_iter=2000, C=1.0),
+    )
+    raw = cross_val_predict(
+        model, features, correctness, cv=cv, method="predict_proba"
+    )[:, 1]
+
+    labels = np.asarray(predictions)
+    corrected = raw.copy()
+    for label in CLASSES:
+        mask = labels == label
+        # Isotonic needs both outcomes present to be identifiable.
+        if mask.sum() < 20 or len(np.unique(correctness[mask])) < 2:
+            continue
+        inner = StratifiedKFold(
+            n_splits=3, shuffle=True, random_state=12000 + repeat
+        )
+        idx = np.flatnonzero(mask)
+        for train_idx, test_idx in inner.split(raw[mask], correctness[mask]):
+            iso = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
+            iso.fit(raw[idx[train_idx]], correctness[idx[train_idx]])
+            corrected[idx[test_idx]] = iso.predict(raw[idx[test_idx]])
+    if not np.isfinite(corrected).all():
+        raise RuntimeError("logit+isotonic calibrator produced non-finite values")
+    return np.clip(corrected, 0.0, 1.0)
 
 
 def crossfit_correctness(
@@ -614,6 +670,12 @@ def main() -> int:
             "correctness_evidence_linear_0.0": evidence_linear,
             "correctness_evidence_blend_0.5": (
                 0.5 * evidence_linear + 0.5 * evidence_tree
+            ),
+            "correctness_logitiso_0.5": crossfit_logit_isotonic(
+                calibration_features, correctness, base_prediction, repeat=repeat
+            ),
+            "correctness_logitiso_evidence_0.6": crossfit_logit_isotonic(
+                evidence_features, correctness, base_prediction, repeat=repeat
             ),
         }
         shuffled_correctness = correctness[
