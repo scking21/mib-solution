@@ -30,7 +30,17 @@ from pathlib import Path
 
 from rapidfuzz import fuzz
 
-from .blend import blended_posterior, build_features, load_blend
+from .blend import (
+    blended_posterior,
+    build_features,
+    load_blend,
+    model_probabilities,
+)
+from .calibrate import (
+    build_calibration_features,
+    calibrated_confidence,
+    load_calibrator,
+)
 from .decide import decide, posterior_for
 from .extract import (
     extract_corrections,
@@ -91,6 +101,31 @@ BLEND_SHA256: str | None = (
 _BLEND: dict | None = None
 _BLEND_LOADED = False
 
+# SHA-256 of rules/correctness.json. Regenerate with
+# scripts/fit_correctness_artifact.py and paste the digest it prints.
+# None disables the check, which is correct only while the artifact is absent.
+CORRECTNESS_SHA256: str | None = (
+    "ea9428234a7b2a3ba2ef80f7ab8e5d9780cc764e249a0903edf5bc87a05e300b"
+)
+
+_CALIBRATOR: dict | None = None
+_CALIBRATOR_LOADED = False
+
+
+def _get_calibrator():
+    """Load the correctness calibrator once per process, tolerating absence.
+
+    Lazy for the same reason as `_get_blend`: the development replay scripts call
+    `predict_packet` directly and never go through the worker pool. Absence
+    returns None and `calibrated_confidence` then emits the baseline confidence,
+    which is provably identical to the uncalibrated build.
+    """
+    global _CALIBRATOR, _CALIBRATOR_LOADED
+    if not _CALIBRATOR_LOADED:
+        _CALIBRATOR = load_calibrator(expected_sha256=CORRECTNESS_SHA256)
+        _CALIBRATOR_LOADED = True
+    return _CALIBRATOR
+
 
 def _get_blend():
     """Load the blend artifact once per process, tolerating its absence.
@@ -114,6 +149,7 @@ def _init_worker(policy_path: str, posteriors_path: str) -> None:
     with open(posteriors_path) as fh:
         _POSTERIORS = json.load(fh)
     _get_blend()
+    _get_calibrator()
 
 
 # One pathological PDF must degrade one case, not the run. The scoring contract
@@ -544,11 +580,14 @@ def predict_packet(packet, policy: Policy, posteriors: dict) -> dict:
     # policy.allowed_labels is still applied below, on top of the blend: a label
     # the policy forbids stays forbidden however confident the model is. That
     # ordering is the trust boundary, not an optimisation.
+    settled = bool(case.adjudicator_finding)
+    policy_posterior = dict(posterior)
+    model_posterior: dict[str, float] | None = None
     blend = _get_blend()
-    if blend is not None and not case.adjudicator_finding:
-        posterior = blended_posterior(
-            blend, posterior, build_features(packet, fields, agreement, case)
-        )
+    if blend is not None and not settled:
+        blend_features = build_features(packet, fields, agreement, case)
+        model_posterior = model_probabilities(blend, blend_features)
+        posterior = blended_posterior(blend, posterior, blend_features)
 
     label, confidence, _ = decide(posterior, policy.allowed_labels(terminal))
 
@@ -572,6 +611,27 @@ def predict_packet(packet, policy: Policy, posteriors: dict) -> dict:
     # recalibration of the posterior scored 14.89 and a 2-D
     # confidence-by-evidence table 14.75, both below the unmodified 14.99. The
     # posterior needs no calibration model on top of it.
+    #
+    # What DID work is a different object: not a recalibration of the posterior,
+    # but a model of whether the *emitted decision* is correct, fitted on the
+    # decision layer's own outputs (mib/calibrate.py). It won 5 of 5 paired
+    # repeats. It runs after `decide()` has already fixed the label, so it cannot
+    # reach a field or an adjudication; settled rows bypass it and keep the
+    # baseline confidence, matching how they were excluded from training.
+    calibrator = _get_calibrator()
+    if calibrator is not None and not settled:
+        confidence = calibrated_confidence(
+            calibrator,
+            build_calibration_features(
+                posterior,
+                policy_posterior,
+                model_posterior,
+                label,
+                confidence,
+                settled,
+            ),
+            confidence,
+        )
     confidence = round(max(0.02, min(0.99, confidence)), 4)
 
     record = {

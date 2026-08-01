@@ -176,6 +176,22 @@ def load_blend(path: Path | str = DEFAULT_BLEND_PATH, *, expected_sha256: str | 
     return artifact
 
 
+def model_probabilities(artifact, features: dict[str, float]
+                        ) -> dict[str, float] | None:
+    """The model's own calibrated probabilities, before any blending.
+
+    Split out of `blended_posterior` so the correctness calibrator
+    (`mib/calibrate.py`) can read the same vector the blend consumed without
+    running inference twice or reimplementing the feature ordering.
+    """
+    if artifact is None:
+        return None
+    names = artifact["feature_names"]
+    vector = np.array([[features.get(n, 0.0) for n in names]], dtype=float)
+    proba = artifact["model"].predict_proba(vector)[0]
+    return dict(zip(artifact["classes"], (float(p) for p in proba)))
+
+
 def blended_posterior(artifact, posterior: dict[str, float],
                       features: dict[str, float]) -> dict[str, float]:
     """Convex blend of the model's calibrated probabilities with the posterior.
@@ -185,11 +201,8 @@ def blended_posterior(artifact, posterior: dict[str, float],
     """
     if artifact is None:
         return posterior
-    names = artifact["feature_names"]
-    vector = np.array([[features.get(n, 0.0) for n in names]], dtype=float)
-    proba = artifact["model"].predict_proba(vector)[0]
     weight = float(artifact["blend_weight"])
-    model_posterior = dict(zip(artifact["classes"], (float(p) for p in proba)))
+    model_posterior = model_probabilities(artifact, features)
     blended = {
         label: (1.0 - weight) * posterior.get(label, 0.0)
         + weight * model_posterior.get(label, 0.0)

@@ -42,6 +42,7 @@ from mib.cli import (
     build_case,
     evidence_key,
 )
+from mib.calibrate import FEATURE_ORDER, build_calibration_features
 from mib.decide import CLASSES, posterior_for
 from mib.evidence_cache import packet_from_record
 from mib.policy import Policy
@@ -216,38 +217,28 @@ def confidence_features(
     confidence: list[float],
     settled: np.ndarray,
 ) -> np.ndarray:
-    """Visible, identity-free features for predicting final correctness."""
-    sorted_probability = np.sort(base_probability, axis=1)
-    margin = sorted_probability[:, -1] - sorted_probability[:, -2]
-    disagreement = np.abs(oof_posterior - oof_base_model).sum(axis=1) / 2.0
-    predicted_one_hot = np.column_stack(
-        [
-            np.asarray([prediction == label for prediction in predictions])
-            for label in CLASSES
-        ]
-    )
-    confidence_by_prediction = np.asarray(confidence)[:, None] * predicted_one_hot
-    margin_by_prediction = margin[:, None] * predicted_one_hot
-    features = np.column_stack(
-        [
-            base_probability,
-            oof_posterior,
-            oof_base_model,
-            np.abs(oof_posterior - oof_base_model),
-            np.asarray(confidence),
-            margin,
-            disagreement,
-            confidence_by_prediction,
-            margin_by_prediction,
-            predicted_one_hot,
-            settled.astype(float),
-        ]
-    )
-    return np.clip(
-        np.nan_to_num(features, nan=0.0, posinf=1_000_000.0, neginf=-1_000_000.0),
-        -1_000_000.0,
-        1_000_000.0,
-    )
+    """Visible, identity-free features for predicting final correctness.
+
+    Delegates row by row to `mib.calibrate.build_calibration_features`, which is
+    the implementation the container runs. Training and inference therefore
+    cannot drift apart: a second copy of this arithmetic would be train/serve
+    skew, and in a 25-column space it fails silently and reads as a weak model.
+    The loop is 1,000 rows per repeat — the vectorised version was not worth a
+    duplicated definition.
+    """
+    rows = []
+    for index in range(len(predictions)):
+        rows.append(
+            build_calibration_features(
+                dict(zip(CLASSES, base_probability[index])),
+                dict(zip(CLASSES, oof_posterior[index])),
+                dict(zip(CLASSES, oof_base_model[index])),
+                predictions[index],
+                float(confidence[index]),
+                bool(settled[index]),
+            )
+        )
+    return np.vstack(rows)
 
 
 def crossfit_correctness(
@@ -339,6 +330,18 @@ def main() -> int:
         default="stratified",
     )
     parser.add_argument("--mask-entities", action="store_true")
+    parser.add_argument(
+        "--dump-calibration",
+        type=Path,
+        default=None,
+        help=(
+            "Write the per-repeat OOF calibration feature matrices and "
+            "correctness vectors here as .npz. This is the input to the "
+            "predeclared final fit in scripts/fit_correctness_artifact.py: "
+            "averaging them is what maps the out-of-fold construction onto the "
+            "single in-sample vector the runtime actually sees."
+        ),
+    )
     args = parser.parse_args()
 
     policy = Policy.load()
@@ -438,6 +441,8 @@ def main() -> int:
         f"{settled.sum()} finding-settled; splitter={args.splitter}",
         file=sys.stderr,
     )
+
+    calibration_dumps: list[tuple[np.ndarray, np.ndarray]] = []
 
     for repeat in range(args.repeats):
         oof_posterior = np.zeros((len(y), len(CLASSES)), dtype=float)
@@ -553,6 +558,9 @@ def main() -> int:
                 file=sys.stderr,
             )
         correctness = np.asarray(base_prediction) == y
+        calibration_dumps.append(
+            (calibration_features.copy(), correctness.astype(float).copy())
+        )
         linear_confidence, tree_confidence = crossfit_correctness(
             calibration_features,
             correctness,
@@ -784,6 +792,22 @@ def main() -> int:
         json.dumps(output, indent=2, sort_keys=True, default=json_default)
         + "\n"
     )
+
+    if args.dump_calibration is not None:
+        args.dump_calibration.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            args.dump_calibration,
+            features=np.stack([f for f, _ in calibration_dumps]),
+            correctness=np.stack([c for _, c in calibration_dumps]),
+            case_ids=np.asarray(case_ids),
+            settled=settled,
+            feature_order=np.asarray(FEATURE_ORDER),
+        )
+        print(
+            f"wrote {args.dump_calibration} "
+            f"repeats={len(calibration_dumps)} cases={len(case_ids)}",
+            file=sys.stderr,
+        )
 
     print(f"\nresearch_score: {chosen_summary['combined']:.6f}")
     print(f"classification: {chosen_summary['classification']:.6f}")
