@@ -70,6 +70,15 @@ CALIBRATOR_NAMES = (
     "correctness_linear_0.0",
     "correctness_blend_0.5",
     "correctness_tree_1.0",
+    # Stage B+: the same correctness target, but given the 64 evidence/coverage
+    # /damage features the blend already computes, on top of the 25 decision
+    # outputs. The shipped calibrator only sees what the decision layer emitted
+    # (posterior, margin, confidence); a competitor memo reports +2.81
+    # calibration from a correctness model over evidence-quality features
+    # instead. Our own closed result was a 2-D confidence-by-evidence *table*,
+    # which is far coarser than this and does not close it.
+    "correctness_evidence_linear_0.0",
+    "correctness_evidence_blend_0.5",
 )
 SHUFFLED_CALIBRATOR_NAME = "shuffled_correctness_0.5"
 
@@ -342,9 +351,29 @@ def main() -> int:
             "single in-sample vector the runtime actually sees."
         ),
     )
+    parser.add_argument(
+        "--allow-approve",
+        default="",
+        help=(
+            "Comma-separated terminals to REMOVE from never_approve_terminals, "
+            "development-only. rules/policy.yaml declines to approve "
+            "med3_no_check on an arithmetic (+0.69 classification for 10 of 20 "
+            "catastrophic false approvals) that was computed BEFORE the blend "
+            "classifier existed. The blend now filters that bucket first, so "
+            "the trade needs re-measuring out of fold before anyone trusts "
+            "either number."
+        ),
+    )
     args = parser.parse_args()
 
     policy = Policy.load()
+    if args.allow_approve:
+        lifted = {t.strip() for t in args.allow_approve.split(",") if t.strip()}
+        unknown = lifted - policy.never_approve
+        if unknown:
+            raise SystemExit(f"not in never_approve_terminals: {sorted(unknown)}")
+        policy.never_approve = policy.never_approve - lifted
+        print(f"lifted never-approve on: {sorted(lifted)}", file=sys.stderr)
     truth_by_id = {
         row["case_id"]: row["adjudication"]
         for row in csv.DictReader(args.labels.open(newline=""))
@@ -566,12 +595,26 @@ def main() -> int:
             correctness,
             repeat=repeat,
         )
+        # Stage B+: same target and same cross-fitting, wider inputs. The
+        # evidence block is out-of-fold-safe by construction -- it is derived
+        # from the packet alone (coverage, damage, document geometry) and never
+        # from a label or from another case.
+        evidence_features = np.hstack([calibration_features, static_base])
+        evidence_linear, evidence_tree = crossfit_correctness(
+            evidence_features,
+            correctness,
+            repeat=repeat,
+        )
         active_calibrated_confidences = {
             "correctness_linear_0.0": linear_confidence,
             "correctness_blend_0.5": (
                 0.5 * linear_confidence + 0.5 * tree_confidence
             ),
             "correctness_tree_1.0": tree_confidence,
+            "correctness_evidence_linear_0.0": evidence_linear,
+            "correctness_evidence_blend_0.5": (
+                0.5 * evidence_linear + 0.5 * evidence_tree
+            ),
         }
         shuffled_correctness = correctness[
             np.random.default_rng(50000 + repeat).permutation(
