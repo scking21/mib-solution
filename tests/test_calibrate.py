@@ -198,3 +198,36 @@ def test_output_is_clipped_to_unit_interval(tmp_path):
         )
     )
     assert calibrated_confidence(load_calibrator(path2), features, 0.3) == 0.0
+
+
+def test_runtime_disable_switch_bypasses_calibrator(monkeypatch):
+    import mib.cli as cli
+
+    previous = (cli._CALIBRATOR, cli._CALIBRATOR_LOADED)
+    try:
+        monkeypatch.setenv("MIB_DISABLE_CONFIDENCE_CALIBRATOR", "1")
+        cli._CALIBRATOR = object()
+        cli._CALIBRATOR_LOADED = False
+        assert cli._get_calibrator() is None
+    finally:
+        cli._CALIBRATOR, cli._CALIBRATOR_LOADED = previous
+
+
+def test_runtime_invalid_calibrator_falls_back_to_baseline(monkeypatch):
+    import mib.cli as cli
+
+    previous = (cli._CALIBRATOR, cli._CALIBRATOR_LOADED)
+    original_loader = cli.load_calibrator
+    try:
+        monkeypatch.delenv("MIB_DISABLE_CONFIDENCE_CALIBRATOR", raising=False)
+
+        def broken_loader(*args, **kwargs):
+            raise RuntimeError("bad calibrator")
+
+        cli.load_calibrator = broken_loader
+        cli._CALIBRATOR = object()
+        cli._CALIBRATOR_LOADED = False
+        assert cli._get_calibrator() is None
+    finally:
+        cli.load_calibrator = original_loader
+        cli._CALIBRATOR, cli._CALIBRATOR_LOADED = previous

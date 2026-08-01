@@ -122,7 +122,22 @@ def _get_calibrator():
     """
     global _CALIBRATOR, _CALIBRATOR_LOADED
     if not _CALIBRATOR_LOADED:
-        _CALIBRATOR = load_calibrator(expected_sha256=CORRECTNESS_SHA256)
+        # This switch is deliberately checked at the runtime load boundary, so
+        # an A/B arm can disable confidence calibration without changing the
+        # extraction or decision path. It is also useful when an image carries
+        # an artifact that is valid JSON but should not be used for a run.
+        disabled = os.environ.get("MIB_DISABLE_CONFIDENCE_CALIBRATOR") == "1"
+        if disabled:
+            _CALIBRATOR = None
+        else:
+            try:
+                _CALIBRATOR = load_calibrator(expected_sha256=CORRECTNESS_SHA256)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                # Confidence calibration is optional. A missing, corrupt, or
+                # incompatible artifact must never take down the packet run or
+                # alter the already-final fields and adjudication. The
+                # confidence-only fallback is the pre-calibrator behavior.
+                _CALIBRATOR = None
         _CALIBRATOR_LOADED = True
     return _CALIBRATOR
 
