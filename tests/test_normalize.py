@@ -319,10 +319,10 @@ class PosteriorBackoffTests(unittest.TestCase):
 class ApplicantNameTests(unittest.TestCase):
     """`applicant_name` must never return a neighbouring field's label.
 
-    It is the only open-vocabulary field, so there is no vocabulary to check a
-    candidate against, and `_NAME_RE` accepts 2-3 Title Case tokens — the exact
-    shape of `Species Code`. When the name value is blank the window slides onto
-    the next label and returns it as an applicant.
+    It is the only open-vocabulary field, so `_NAME_RE` accepts 2-3 Title Case
+    tokens — the exact shape of a neighbouring label or closed-vocabulary
+    value. When the name value is blank the window slides onto the next field
+    and returns it as an applicant.
 
     Measured on the submitted validation predictions: 136 of 4,690 non-blank
     names started with a label word. No true training name contains one in any
@@ -349,13 +349,40 @@ class ApplicantNameTests(unittest.TestCase):
             name, _ = _extract_name(f"Applicant Name:\n{damaged}")
             self.assertEqual(name, "", f"{damaged!r} is damaged label text")
 
+    def test_closed_vocab_values_and_prefixes_are_rejected(self):
+        from mib.extract import _extract_name
+        closed_values = ["Titan Freeport", "Luyten-b", "Europa Station"]
+        for leaked in ("Titan Freeport", "Luyten-b Oriul Ixokesh"):
+            name, conf = _extract_name(
+                f"Applicant Name:\n{leaked}", closed_values=closed_values
+            )
+            self.assertEqual(name, "", leaked)
+            self.assertEqual(conf, 0.0, leaked)
+
+    def test_extract_fields_passes_policy_vocab_to_name_filter(self):
+        from mib.extract import extract_fields
+        from mib.policy import Policy
+        fields = extract_fields(
+            "Applicant Name: Titan Freeport\nHome World: Titan Freeport",
+            Policy.load(),
+        )
+        self.assertEqual(fields["applicant_name"], ("", 0.0))
+
+    def test_unscored_biometric_labels_are_rejected(self):
+        from mib.extract import _extract_name
+        for label in ("Observed Match", "Spectres Observed"):
+            name, conf = _extract_name(f"Applicant Name:\n{label}")
+            self.assertEqual(name, "", label)
+            self.assertEqual(conf, 0.0, label)
+
     def test_real_names_still_extract(self):
         """The over-rejection guard: the alien name vocabulary must survive."""
+        closed_values = ["Titan Freeport", "Luyten-b", "Europa Station"]
         for text, want in (("Applicant Name: Zed Zarnax", "Zed Zarnax"),
                            ("Name: Veerix Xanvara", "Veerix Xanvara"),
                            ("Applicant: Solix Qorquell", "Solix Qorquell"),
                            ("Applicant Name: Tekmora Ixovara", "Tekmora Ixovara")):
-            name, conf = _extract_name(text)
+            name, conf = _extract_name(text, closed_values=closed_values)
             self.assertEqual(name, want)
             self.assertGreater(conf, 0.8)
 

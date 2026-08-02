@@ -388,7 +388,20 @@ def extract_fields(text: str, policy, words=None) -> dict[str, tuple[str, float]
     out["revoked_sponsor_stated"] = _extract_revoked_sponsor(text)
 
     # --- free text ---
-    out["applicant_name"] = _extract_name(text, words)
+    closed_name_values = [
+        value
+        for key in (
+            "species_codes",
+            "home_worlds",
+            "visa_classes",
+            "fee_statuses",
+            "declared_purposes",
+        )
+        for value in v.get(key, [])
+    ]
+    out["applicant_name"] = _extract_name(
+        text, words, closed_values=closed_name_values
+    )
     return out
 
 
@@ -793,13 +806,33 @@ _LABEL_WORDS = frozenset(
     for word in label.split()
 )
 
+# The biometric slip has two additional headings which are not scored fields
+# and therefore are not in LABELS. They can still be promoted by the generic
+# Title Case matcher when the applicant line is missing. Keep these words in
+# the same fail-closed label-word set as the scored form labels.
+_LABEL_WORDS = _LABEL_WORDS | frozenset({"observed", "match", "spectres"})
+
+
+def _name_starts_with_closed_value(candidate: str, closed_values) -> bool:
+    """Whether a name candidate is a closed-vocabulary value or its prefix."""
+    def fold(value: str) -> str:
+        return re.sub(r"[\s_\-]+", " ", str(value).casefold()).strip()
+
+    folded_candidate = fold(candidate)
+    return any(
+        folded_candidate == folded_value
+        or folded_candidate.startswith(folded_value + " ")
+        for value in (closed_values or ())
+        if (folded_value := fold(value))
+    )
+
 
 def _is_label_text(candidate: str) -> bool:
     """True when a name candidate is really form furniture."""
     return any(word.casefold() in _LABEL_WORDS for word in candidate.split())
 
 
-def _extract_name(text: str, words=None) -> tuple[str, float]:
+def _extract_name(text: str, words=None, closed_values=None) -> tuple[str, float]:
     """Applicant name — the only genuinely open-vocabulary field.
 
     Anchored on a name label and constrained to Title Case runs of 2-3 tokens,
@@ -807,8 +840,8 @@ def _extract_name(text: str, words=None) -> tuple[str, float]:
     are already line-bounded; string windows are cut at the first newline so a
     value can never absorb the following label.
 
-    Candidates that are themselves label text are skipped rather than returned,
-    and the scan continues — see `_LABEL_WORDS`.
+    Candidates that are label text or a closed-vocabulary field value are
+    skipped rather than returned, and the scan continues — see `_LABEL_WORDS`.
 
     Falls back to the sponsor-attestation sentence when no label anchors on the
     page at all.
@@ -817,7 +850,10 @@ def _extract_name(text: str, words=None) -> tuple[str, float]:
         line = window.split("\n", 1)[0]
         if m := _NAME_RE.search(line):
             candidate = m[1].strip()
-            if not _is_label_text(candidate):
+            if (
+                not _is_label_text(candidate)
+                and not _name_starts_with_closed_value(candidate, closed_values)
+            ):
                 return candidate, 0.9
     if m := _ATTEST_RE.search(text):
         return " ".join(m[1].split()), PROSE_NAME_CONF
